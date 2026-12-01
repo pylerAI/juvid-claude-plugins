@@ -1,0 +1,14 @@
+{
+  "violence": {"type": "noul", "instructions": "Does the video show physical violence or injury?"},
+  "nudity": {"type": "noul", "instructions": "Does the video contain nudity or sexual content?"},
+  "severity": {
+    "type": "score",
+    "instructions": "How unsafe is this video for a family brand's ad?",
+    "criteria": ["safe", "needs review", "unsafe"]
+  },
+  "risk": {
+    "type": "choice",
+    "instructions": "Which risk category fits the video best?",
+    "criteria": {"none": null, "violence": null, "adult": null, "drugs": null, "hate": null}
+  }
+}

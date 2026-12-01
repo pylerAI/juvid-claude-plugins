@@ -1,0 +1,118 @@
+# Juvid API reference (systemone)
+
+Base URL: `https://juvid.ai/api` — every path below starts with `/v1`.
+
+Auth: `Authorization: Bearer <JUVID_API_KEY>` (keys start with `jv_live_`). Create and revoke keys at https://juvid.ai/console/api-keys. A Juvid key can call only the `/v1/systemone*` endpoints below.
+
+Errors use `{"detail": "...", "code": "..."}`. `code` is stable; `detail` is for humans.
+
+## Quota
+
+Each `POST /v1/systemone` and each `POST /v1/systemone/jobs` uses one video from the organization's quota. A request that gets no answer — `400`, `404`, `503`, or a job that ends `failed` — is not charged or is returned. Uploading is free.
+
+| Status / code | Meaning |
+|---|---|
+| `422 quota_exceeded_videos` | Quota used up. Do not retry. |
+| `422 systemone_no_org` | The key belongs to no organization. |
+
+## Request body (shared)
+
+```json
+{
+  "model": "optional model id; omit for the default",
+  "state": "What the questions are about. A string, object or array.",
+  "questions": {
+    "<question id>": {"type": "noul|choice|score|time", "instructions": "...", "criteria": ...}
+  }
+}
+```
+
+- 1–64 questions. Ids are yours; they are not shown to the model and come back as answer keys.
+- Unknown question fields are passed to the model unchanged.
+
+| Type | `criteria` | Answer |
+|---|---|---|
+| `noul` | optional `{"true": "...", "false": "..."}` | `{"type": "noul", "noul": 0.93}` — probability of yes |
+| `choice` | required: `{"option": "description" \| null, ...}` (1–255 options) | `{"type": "choice", "choice": "news", "probabilities": {...}, "confidence": 0.8}` |
+| `score` | required: list of 2–10 level descriptions, lowest first | `{"type": "score", "score": 0.80, "legend": {"0": "calm", "1": "uneasy", "2": "dangerous"}, "probabilities": {"0": 0.33, "1": 0.54, "2": 0.13}, "confidence": 0.31}` — `score` is the probability-weighted level (a float from 0 to levels−1), not an index; the most likely level is the argmax of `probabilities` |
+| `time` | optional; video jobs only | `{"type": "time", "presence": 0.9997, "best": {"start": 0.0, "end": 10.0, "score": 0.82} \| null, "segments": [{"start": 0.0, "end": 9.0, "score": 0.82}], "resolution_s": 1.0}` — seconds; `segments` may be empty and `best` null when nothing is found |
+
+`probabilities` of `choice` sum to about 1 over the options; `confidence` is optional.
+
+## `POST /v1/systemone` — synchronous, no video
+
+Body: the shared body. Returns `200`:
+
+```json
+{"id": "systemone-...", "created": 1795755658, "model": "...", "answers": {"<id>": {...}},
+ "usage": {"input_tokens": 122, "output_tokens": 0}, "diagnostics": null, "partial_failures": null}
+```
+
+`created` is Unix seconds. Questions that failed appear only in `partial_failures` (null when none failed). Ignore `diagnostics`. Sending `videos` here returns `422 systemone_video_requires_job`.
+
+| Status / code | Meaning |
+|---|---|
+| `400 systemone_invalid_request` | The model rejected the request; `detail` says why. Not charged. |
+| `404 systemone_model_not_found` | `model` is not served. Not charged. |
+| `503` | Temporarily unavailable. Not charged. Retry with backoff. |
+
+## `POST /v1/systemone/jobs` — video, asynchronous
+
+Body: the shared body plus
+
+```json
+{
+  "video": {"url": "https://..."},
+  "callback_url": "https://your.service/juvid-callback"
+}
+```
+
+`video` holds exactly one of:
+
+- `url` — public http(s) URL of the video file
+- `upload_id` — from `POST /v1/systemone/uploads`
+- `video_id` — a video in your library
+
+Returns `202 {"job_id": "...", "status": "queued"}`. With `callback_url`, the finished job is POSTed there. Treat the callback as a hint: fetch `GET /jobs/{job_id}` before trusting its content, and keep polling as a fallback in case the callback never arrives.
+
+## `GET /v1/systemone/jobs/{job_id}`
+
+```json
+{
+  "job_id": "...",
+  "status": "queued | processing | succeeded | failed",
+  "model": "...",
+  "result": {"id": "...", "answers": {...}, "partial_failures": {...}},
+  "error": null,
+  "created_at": "2026-11-27T01:23:45Z",
+  "updated_at": "2026-11-27T01:24:30Z"
+}
+```
+
+`result` is set only when `succeeded`; `error` only when `failed` (not charged). Poll every 2–10 s with backoff, or use `callback_url`.
+
+`GET /v1/systemone/jobs?limit=20&cursor=...` lists jobs newest first (`{"items": [...], "next_cursor": ...}`, `limit` 1–100).
+
+## Uploads
+
+`POST /v1/systemone/uploads` — `multipart/form-data` with `file` (required; `.mp4`, `.m4v`, `.mov`, `.webm`, `.mkv`) and optional `folder_id`. `Content-Length` is required (no chunked transfer). Returns `201`:
+
+```json
+{"upload_id": "...", "folder_id": null, "filename": "clip.mp4", "size_bytes": 1234, "content_type": "video/mp4", "created_at": "...", "playback_url": "..."}
+```
+
+| Status / code | Meaning |
+|---|---|
+| `411 systemone_upload_length_required` | Missing `Content-Length`. |
+| `413 systemone_upload_too_large` | File is over the upload size limit. |
+| `422 systemone_upload_limit_reached` | The organization's upload storage is full. Delete some uploads first. |
+
+- `GET /v1/systemone/uploads?limit=&cursor=&folder_id=` — list
+- `GET /v1/systemone/uploads/{upload_id}` — one upload with a fresh `playback_url`
+- `DELETE /v1/systemone/uploads/{upload_id}` — `204`. Jobs still using it end `failed` (not charged).
+
+## Folders
+
+- `GET /v1/systemone/folders` — `{"items": [{"folder_id", "name", "upload_count", "created_at"}]}`
+- `POST /v1/systemone/folders` `{"name": "..."}` — `201`; `409` if the name exists
+- `DELETE /v1/systemone/folders/{folder_id}` — `204`; `409` if it still holds uploads

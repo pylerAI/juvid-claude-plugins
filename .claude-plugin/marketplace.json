@@ -1,0 +1,18 @@
+{
+  "name": "juvid",
+  "owner": {
+    "name": "Juvid",
+    "url": "https://juvid.ai"
+  },
+  "metadata": {
+    "description": "Claude Code plugins for the Juvid video question-answering API."
+  },
+  "plugins": [
+    {
+      "name": "juvid",
+      "source": "./plugins/juvid",
+      "category": "video",
+      "tags": ["video", "video-understanding", "brand-safety", "api"]
+    }
+  ]
+}

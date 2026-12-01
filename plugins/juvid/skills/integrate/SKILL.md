@@ -1,0 +1,53 @@
+---
+name: integrate
+description: Add Juvid video question-answering calls to the user's own codebase — client code for submitting video jobs, polling or receiving callbacks, uploads, reading typed answers (noul, choice, score, time) and handling quota and retry errors, in the project's language and HTTP library. Use when someone wants to "integrate Juvid", "call the Juvid API from our backend", "add brand-safety checks with Juvid to our upload pipeline", "write a Juvid client", or asks how to use the Juvid API in code. Not for asking about a video right now — use the ask-video skill for that.
+---
+
+# Integrate the Juvid API into the user's code
+
+Write production-quality code in the user's repository that calls Juvid. The API contract is in [../ask-video/references/api.md](../ask-video/references/api.md) — read it before writing code. Language patterns are in [references/python.md](references/python.md) and [references/typescript.md](references/typescript.md); for other languages follow the same structure.
+
+## 1. Look before writing
+
+Find out, from the repository, not by asking when the code can tell you:
+
+- Language, framework, HTTP client already in use (httpx/requests, fetch/axios, net/http, ...). Use that; do not add a new HTTP dependency.
+- How config and secrets are loaded (env vars, settings module, secret manager). The key goes through the same path, named `JUVID_API_KEY`.
+- Whether there is a job queue / background worker (Celery, RQ, Sidekiq, BullMQ, Cloud Tasks) and a public web server that could receive callbacks.
+- Test framework and how existing HTTP clients are mocked.
+
+Ask the user only what the repository cannot answer: which questions to ask about each video, and what to do with the answers.
+
+## 2. Pick the flow
+
+| Situation | Flow |
+|---|---|
+| Public web endpoint available | `callback_url` on job creation + a callback handler that re-fetches the job by id. Keep a slow poll as a fallback. |
+| Background worker, no public endpoint | Create the job, then poll `GET /v1/systemone/jobs/{id}` from the worker with backoff (2 s → 10 s cap) and an overall deadline. |
+| Short script / CLI | Create + poll inline. |
+| Text only | `POST /v1/systemone` (synchronous). |
+
+Videos the service already stores at a public URL → `video.url`. Files only on the user's side → `POST /v1/systemone/uploads` first, then `video.upload_id`; delete the upload after the job ends (stored uploads count against an organization limit).
+
+## 3. Rules for the code
+
+- **Secrets:** read `JUVID_API_KEY` from configuration. Never hard-code it, log it, put it in URLs, or commit it. Add it to `.env.example` (empty) if the project has one.
+- **Base URL** configurable (`JUVID_API_BASE`, default `https://juvid.ai/api`).
+- **Typed answers:** model the four answer shapes (`noul`, `choice`, `score`, `time`) with the project's typing tools (dataclasses/pydantic, TypeScript types, structs). Handle `partial_failures` — a question can be missing from `answers`.
+- **Errors:**
+  - `429`, `502`, `503`, `504` → retry with exponential backoff and jitter (honor `Retry-After`). Safe for job creation: these are not charged.
+  - Network error after sending a create request → do not blindly resend (a job may exist); surface it or reconcile with `GET /v1/systemone/jobs`.
+  - `422 quota_exceeded_videos` → stop and alert; never retry in a loop.
+  - `400 systemone_invalid_request` → a bug in the questions; log `detail`, do not retry.
+  - Job `failed` → record `error`; it was not charged.
+- **Idempotency:** store `job_id` with your own record as soon as the job is accepted so a crash does not create a second job.
+- **Questions as config:** keep question sets in one module or config file, not scattered through call sites.
+- **Callback handler:** accept the POST quickly (2xx), then fetch the job by `job_id` with the API key and use that response. Do not trust the callback body alone.
+
+## 4. Tests
+
+Add tests with the project's mocking approach covering: job accepted → polled → `succeeded` with each answer type parsed; `failed` job; `503` then success (retry); `422 quota_exceeded_videos` (no retry); missing answer in `partial_failures`. Do not hit the real API in tests.
+
+## 5. Finish
+
+Tell the user what you added, which env vars to set, and that each job uses one video from their quota. Offer a one-off real run only if they want it, and only with their key already in the environment.

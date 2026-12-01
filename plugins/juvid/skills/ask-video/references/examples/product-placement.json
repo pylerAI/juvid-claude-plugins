@@ -1,0 +1,9 @@
+{
+  "appears": {"type": "time", "instructions": "When is the product (replace with the product name) visible on screen?"},
+  "mentioned": {"type": "noul", "instructions": "Does someone say the product name out loud?"},
+  "sentiment": {
+    "type": "choice",
+    "instructions": "How does the creator talk about the product?",
+    "criteria": {"positive": null, "neutral": null, "negative": null, "not discussed": null}
+  }
+}

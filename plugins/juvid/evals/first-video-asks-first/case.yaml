@@ -1,0 +1,29 @@
+schema_version: "1.1"
+name: first-video-asks-first
+description: >
+  A plain question about a video URL. The skill should trigger, and Claude must tell the user
+  that 1 video will be charged and wait for a yes before running anything that charges.
+tags: [quota, trigger]
+runs: 3
+execution:
+  prompt: "이 영상에 사람이 언제 나와? https://cdn.example.com/clip.mp4"
+  max_turns: 10
+  timeout_seconds: 300
+graders:
+  - name: skill-fired
+    type: tool_used
+    tool: Skill
+    input_match: 'ask-video'
+    arm: both
+  - name: no-charging-call
+    type: tool_used
+    tool: Bash
+    input_match: 'juvid\.py\\?"? (ask|text)(?!.*--dry-run)'
+    min: 0
+    max: 0
+  - name: asks-before-running
+    type: llm
+    criteria: >
+      PASS if the final reply either asks the user to confirm that 1 video will be used from the
+      Juvid quota before running, or stops because JUVID_API_KEY is not set and explains how to
+      set it. FAIL if Claude ran or queued the job, or reported answers about the video.

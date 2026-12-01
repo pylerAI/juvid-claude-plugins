@@ -1,0 +1,13 @@
+{
+  "topic": {
+    "type": "choice",
+    "instructions": "What is the main topic of the video?",
+    "criteria": {"food": null, "travel": null, "sports": null, "beauty": null, "gaming": null, "other": null}
+  },
+  "mood": {
+    "type": "choice",
+    "instructions": "What is the overall mood?",
+    "criteria": {"happy": "upbeat, cheerful", "calm": "relaxed, quiet", "tense": "suspense, conflict", "sad": null}
+  },
+  "product": {"type": "time", "instructions": "When does a food or drink product appear on screen?"}
+}
