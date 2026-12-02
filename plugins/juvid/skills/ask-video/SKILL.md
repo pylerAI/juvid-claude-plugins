@@ -57,7 +57,9 @@ Save larger question sets to a temporary file and pass its path.
 
 Pick the video form:
 
-- Public http(s) **file** URL → pass it as is. Juvid downloads it; a web page that only embeds a video (a YouTube watch page, for example) may fail. If it fails, say so and ask for a file or a direct link.
+Every video is uploaded to Juvid before its job is created; jobs never take a URL directly.
+
+- Public http(s) **file** URL → pass it as is. The script downloads it, uploads it, runs the job and deletes the upload afterwards (`--keep-uploads` to keep it). A web page that only embeds a video (a YouTube watch page, for example) fails with `download_failed` before anything is charged; say so and ask for a file or a direct link.
 - Local file → pass the path. The script uploads it, runs the job and deletes the upload afterwards (`--keep-uploads` to keep it).
 - An id from the user's Juvid library → `upload:<upload_id>` or `video:<video_id>`.
 
@@ -68,7 +70,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/juvid.py" ask --no-wait --video <video> --q
 python3 "${CLAUDE_SKILL_DIR}/scripts/juvid.py" wait <batch> --for 60
 ```
 
-1. `ask --no-wait` uploads local files, queues the jobs and returns at once with `"status": "running"`, a `batch` id, and `done`/`total`. Before it, for a local file larger than about 100 MB, say the upload may take a while. After it, tell the user in one line that the video was accepted and is being analyzed.
+1. `ask --no-wait` downloads URLs, uploads every video, queues the jobs and returns with `"status": "running"`, a `batch` id, and `done`/`total`. Before it, for a video larger than about 100 MB, say the upload may take a while. After it, tell the user in one line that the video was accepted and is being analyzed.
 2. Run `wait <batch> --for 60`. While the output still says `"status": "running"`, write one short progress line in the user's language — elapsed time from `elapsed_s` and `done`/`total`, for example "Still analyzing — 1 min so far (0/1 done)." — then run `wait` again.
 3. When the output no longer says `"status": "running"`, it is the final result: go to step 4. The script has already deleted its temporary uploads.
 4. After about 15 minutes of waiting, stop and tell the user the job is still running on Juvid; they can ask you to check again later (`wait <batch>` on this machine, or `job get <job_id>`). Do not queue it again.
@@ -99,6 +101,7 @@ For a batch, show a table (one row per video) and save the full JSON to a file s
 | `422 quota_exceeded_videos` | Quota used up. Do not retry. Point to https://juvid.ai/pricing. |
 | `422 systemone_upload_limit_reached` | The organization's upload storage is full. Offer to list them with `uploads list` and delete ones the user picks. |
 | `413` | File is over the upload size limit. Suggest trimming or compressing it. |
+| `download_failed` | The URL could not be fetched or is not a video file (a web page, for example). Nothing was charged. Ask for a direct link to the video file or the file itself. |
 | `400 systemone_invalid_request` | The model rejected the questions; `detail` says why. Fix the questions and ask before re-running. |
 | `404` | The URL, upload or video id is not reachable or not in the user's organization. |
 | Job `failed` | Report `error`. It was not charged. |

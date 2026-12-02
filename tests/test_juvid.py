@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "plugins/juvid/skills/ask-video/scripts"))
 import juvid  # noqa: E402
 
 KEY = "jv_live_test"
+MEDIA = b"\x00\x00\x00\x18ftypmp42fake-video"
 QUESTIONS = json.dumps(
     {
         "violence": {"type": "noul", "instructions": "Is there violence?"},
@@ -47,13 +48,28 @@ class FakeApi:
         self.script: dict[tuple[str, str], list[tuple[int, object]]] = {}
         self.polls_before_done = 1
         self.jobs: dict[str, int] = {}
+        # Files served under /media/ (a third-party host, not the API): path -> (status, content type, bytes).
+        self.media: dict[str, tuple[int, str, bytes]] = {}
+        self.downloads: list[dict] = []
         api = self
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *a):  # silence
                 pass
 
+            def _media(self) -> None:
+                api.downloads.append({"path": self.path, "headers": dict(self.headers)})
+                status, ctype, raw = api.media.get(self.path, (200, "video/mp4", MEDIA))
+                self.send_response(status)
+                if ctype:
+                    self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
             def _handle(self, method: str) -> None:
+                if method == "GET" and self.path.startswith("/media/"):
+                    return self._media()
                 length = int(self.headers.get("Content-Length") or 0)
                 body = self.rfile.read(length) if length else b""
                 api.calls.append({"method": method, "path": self.path, "headers": dict(self.headers),
@@ -76,7 +92,8 @@ class FakeApi:
                 self._handle("DELETE")
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.base = f"http://127.0.0.1:{self.server.server_port}/api"
+        self.origin = f"http://127.0.0.1:{self.server.server_port}"
+        self.base = f"{self.origin}/api"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def close(self) -> None:
@@ -126,17 +143,59 @@ class JuvidCliTest(unittest.TestCase):
             code = juvid.main(list(argv), client_factory=self.client)
         return code, json.loads(out.getvalue())
 
+    def url(self, name: str) -> str:
+        return f"{self.api.origin}/media/{name}"
+
     def posts(self, path: str) -> list[dict]:
         return [c for c in self.api.calls if c["method"] == "POST" and c["path"].endswith(path)]
 
-    def test_ask_url_queues_and_polls(self):
-        code, out = self.run_cli("ask", "--video", "https://cdn.example.com/a.mp4", "--questions", QUESTIONS)
+    def test_ask_url_downloads_uploads_then_queues(self):
+        code, out = self.run_cli("ask", "--video", self.url("a.mp4"), "--questions", QUESTIONS)
         self.assertEqual(code, 0)
         self.assertEqual(out["job"]["status"], "succeeded")
         self.assertEqual(out["job"]["result"]["answers"]["violence"]["noul"], 0.04)
+        self.assertEqual(out["upload_id"], "up1")
+        # The URL is fetched without the API key, then uploaded; the job never gets `video.url`.
+        self.assertEqual(len(self.api.downloads), 1)
+        self.assertNotIn("Authorization", self.api.downloads[0]["headers"])
+        upload = self.posts("/systemone/uploads")[0]
+        self.assertIn(MEDIA, upload["body"])
+        self.assertIn(b'filename="a.mp4"', upload["body"])
         body = json.loads(self.posts("/systemone/jobs")[0]["body"])
-        self.assertEqual(body["video"], {"url": "https://cdn.example.com/a.mp4"})
+        self.assertEqual(body["video"], {"upload_id": "up1"})
         self.assertNotIn("model", body)
+        deletes = [c["path"] for c in self.api.calls if c["method"] == "DELETE"]
+        self.assertEqual(deletes, ["/api/v1/systemone/uploads/up1"])
+
+    def test_url_without_extension_named_from_content_type(self):
+        self.api.media["/media/stream"] = (200, "video/webm", MEDIA)
+        code, _ = self.run_cli("ask", "--video", self.url("stream"), "--questions", QUESTIONS)
+        self.assertEqual(code, 0)
+        self.assertIn(b'filename="stream.webm"', self.posts("/systemone/uploads")[0]["body"])
+
+    def test_url_web_page_fails_before_upload_or_job(self):
+        self.api.media["/media/watch.mp4"] = (200, "text/html; charset=utf-8", b"<html></html>")
+        code, out = self.run_cli("ask", "--video", self.url("watch.mp4"), "--questions", QUESTIONS)
+        self.assertEqual(code, 1)
+        self.assertEqual(out["error"]["code"], "download_failed")
+        self.assertEqual(self.api.calls, [])  # nothing uploaded, nothing charged
+
+    def test_url_unknown_type_fails(self):
+        self.api.media["/media/blob"] = (200, "", MEDIA)
+        code, out = self.run_cli("ask", "--video", self.url("blob"), "--questions", QUESTIONS)
+        self.assertEqual(code, 1)
+        self.assertEqual(out["error"]["code"], "download_failed")
+        self.assertEqual(self.api.calls, [])
+
+    def test_url_http_error_fails_and_batch_continues(self):
+        self.api.media["/media/gone.mp4"] = (404, "text/plain", b"nope")
+        code, out = self.run_cli("ask", "--questions", QUESTIONS,
+                                 "--video", self.url("gone.mp4"), "--video", self.url("ok.mp4"))
+        self.assertEqual(code, 0)
+        self.assertEqual(out["results"][0]["error"]["code"], "download_failed")
+        self.assertIn("404", out["results"][0]["error"]["detail"])
+        self.assertEqual(out["results"][1]["job"]["status"], "succeeded")
+        self.assertEqual(len(self.posts("/systemone/jobs")), 1)
 
     def test_ask_local_file_uploads_then_deletes(self):
         with tempfile.TemporaryDirectory() as d:
@@ -162,7 +221,7 @@ class JuvidCliTest(unittest.TestCase):
 
     def test_retries_503_then_succeeds(self):
         self.api.script[("POST", "/api/v1/systemone/jobs")] = [(503, {"detail": "busy", "code": "systemone_unavailable"})]
-        code, out = self.run_cli("ask", "--video", "https://cdn.example.com/a.mp4", "--questions", QUESTIONS)
+        code, out = self.run_cli("ask", "--video", self.url("a.mp4"), "--questions", QUESTIONS)
         self.assertEqual(code, 0)
         self.assertEqual(len(self.posts("/systemone/jobs")), 2)
         self.assertEqual(self.sleeps[0], 1.0)
@@ -175,31 +234,36 @@ class JuvidCliTest(unittest.TestCase):
         self.api.jobs["a"] = 0
         code, out = self.run_cli(
             "ask", "--questions", QUESTIONS,
-            "--video", "https://x.example/1.mp4", "--video", "https://x.example/2.mp4",
-            "--video", "https://x.example/3.mp4",
+            "--video", self.url("1.mp4"), "--video", self.url("2.mp4"),
+            "--video", self.url("3.mp4"),
         )
         self.assertEqual(code, 0)  # one video succeeded
         self.assertEqual(out["results"][0]["job"]["status"], "succeeded")
         self.assertEqual(out["results"][1]["error"]["code"], "quota_exceeded_videos")
-        self.assertEqual(out["skipped"], ["https://x.example/3.mp4"])
+        self.assertEqual(out["skipped"], [self.url("3.mp4")])
         self.assertEqual(len(self.posts("/systemone/jobs")), 2)  # no retry on 422
+        # The upload made for the video that got no job is cleaned up too.
+        deletes = [c["path"] for c in self.api.calls if c["method"] == "DELETE"]
+        self.assertEqual(deletes, ["/api/v1/systemone/uploads/up1"] * 2)
 
     def test_failed_job_exits_nonzero(self):
         self.api.script[("GET", "/api/v1/systemone/jobs/job1")] = [
             (200, {"job_id": "job1", "status": "failed", "model": "m", "result": None, "error": "unreadable",
                    "created_at": "x", "updated_at": "x"})
         ]
-        code, out = self.run_cli("ask", "--video", "https://cdn.example.com/a.mp4", "--questions", QUESTIONS)
+        code, out = self.run_cli("ask", "--video", self.url("a.mp4"), "--questions", QUESTIONS)
         self.assertEqual(code, 1)
         self.assertEqual(out["job"]["error"], "unreadable")
 
     def test_dry_run_calls_nothing(self):
         code, out = self.run_cli("ask", "--dry-run", "--questions", QUESTIONS,
-                                 "--video", "https://x.example/1.mp4", "--video", "video:abc")
+                                 "--video", self.url("1.mp4"), "--video", "video:abc")
         self.assertEqual(code, 0)
         self.assertEqual(out["videos_charged"], 2)
+        self.assertEqual(out["requests"][0]["video"], {"upload_id": f"<upload of {self.url('1.mp4')}>"})
         self.assertEqual(out["requests"][1]["video"], {"video_id": "abc"})
         self.assertEqual(self.api.calls, [])
+        self.assertEqual(self.api.downloads, [])
 
     def test_text_sync(self):
         code, out = self.run_cli("text", "--state", "hello", "--questions", QUESTIONS)
@@ -208,7 +272,7 @@ class JuvidCliTest(unittest.TestCase):
 
     def test_invalid_questions_rejected_locally(self):
         bad = json.dumps({"q": {"type": "score", "instructions": "x", "criteria": ["only one"]}})
-        code, out = self.run_cli("ask", "--video", "https://x.example/1.mp4", "--questions", bad)
+        code, out = self.run_cli("ask", "--video", self.url("1.mp4"), "--questions", bad)
         self.assertEqual(code, 1)
         self.assertEqual(out["error"]["code"], "usage_error")
         self.assertEqual(self.api.calls, [])
@@ -236,7 +300,7 @@ class JuvidCliTest(unittest.TestCase):
     def test_no_wait_then_wait_reports_progress_then_result(self):
         batch_dir = self._batch_dir()
         self.api.polls_before_done = 2
-        code, out = self.run_cli("ask", "--no-wait", "--video", "https://cdn.example.com/a.mp4",
+        code, out = self.run_cli("ask", "--no-wait", "--video", self.url("a.mp4"),
                                  "--questions", QUESTIONS)
         self.assertEqual(code, 0)
         self.assertEqual(out["status"], "running")
@@ -277,7 +341,7 @@ class JuvidCliTest(unittest.TestCase):
     def test_wait_waits_up_to_for_seconds_within_one_call(self):
         self._batch_dir()
         self.api.polls_before_done = 3
-        _, out = self.run_cli("ask", "--no-wait", "--video", "https://cdn.example.com/a.mp4",
+        _, out = self.run_cli("ask", "--no-wait", "--video", self.url("a.mp4"),
                               "--questions", QUESTIONS)
         code, out = self.run_cli("wait", out["batch"], "--for", "600")  # fake sleep: returns when done
         self.assertEqual(out["job"]["status"], "succeeded")

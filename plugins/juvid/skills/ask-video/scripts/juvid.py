@@ -12,7 +12,7 @@ Commands:
   ask       ask questions about one or more videos (URL, local file, upload:<id>, video:<id>)
   wait      wait on a batch started with `ask --no-wait`, a bounded time per call
   text      ask questions about text, synchronously (no video)
-  upload    upload a local video file and print its upload_id
+  upload    upload a local video file and print its upload_id (ask uploads every video first)
   job       get | list | wait
   uploads   list | delete
   folders   list | create | delete
@@ -36,7 +36,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-VERSION = "0.1.5"
+VERSION = "0.1.6"
 DEFAULT_BASE = "https://juvid.ai/api"
 KEY_URL = "https://juvid.ai/console/api-keys"
 USER_AGENT = f"juvid-claude-plugin/{VERSION}"
@@ -44,6 +44,13 @@ USER_AGENT = f"juvid-claude-plugin/{VERSION}"
 QUESTION_TYPES = {"noul", "choice", "score", "time"}
 MAX_QUESTIONS = 64
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".webm", ".mkv"}
+VIDEO_TYPES = {
+    "video/mp4": ".mp4",
+    "video/x-m4v": ".m4v",
+    "video/quicktime": ".mov",
+    "video/webm": ".webm",
+    "video/x-matroska": ".mkv",
+}
 DEFAULT_STATE = "A video submitted for review."
 RETRY_STATUSES = {429, 502, 503, 504}
 TERMINAL = {"succeeded", "failed"}
@@ -267,6 +274,49 @@ def video_spec(spec: str) -> tuple[str, Any]:
     raise UsageError(f"{spec}: not an http(s) URL, upload:<id>, video:<id> or an existing file")
 
 
+def download(url: str, dest_dir: Path, *, timeout: float = 300) -> Path:
+    """Download a video URL to dest_dir so it can be uploaded. Never sends the API key.
+
+    Fails with `download_failed` before anything is uploaded or charged when the URL
+    cannot be fetched or does not return a supported video file (a web page, for example).
+    """
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        raise ApiError(0, "download_failed", f"{url}: HTTP {e.code}") from None
+    except (urllib.error.URLError, OSError) as e:
+        raise ApiError(0, "download_failed", f"{url}: {getattr(e, 'reason', e)}") from None
+    with resp:
+        # get_content_type() falls back to text/plain when the header is missing.
+        ctype = resp.headers.get_content_type().lower() if resp.headers.get("Content-Type") else ""
+        name = Path(urllib.parse.unquote(urllib.parse.urlsplit(resp.geturl()).path)).name
+        ext = Path(name).suffix.lower()
+        if ext not in VIDEO_EXTS:
+            ext = VIDEO_TYPES.get(ctype, "")
+            name = f"{Path(name).stem or 'video'}{ext}"
+        if not ext or ctype.startswith("text/"):
+            raise ApiError(0, "download_failed",
+                           f"{url}: not a video file (Content-Type {ctype or 'unknown'}); "
+                           "use a direct link to a video file")
+        dest = dest_dir / name
+        total = int(resp.headers.get("Content-Length") or 0)
+        got, next_report = 0, 0.25
+        try:
+            with dest.open("wb") as f:
+                while chunk := resp.read(CHUNK):
+                    f.write(chunk)
+                    got += len(chunk)
+                    if total and got / total >= next_report:
+                        log(f"downloading {name}: {int(100 * got / total)}%")
+                        next_report += 0.25
+        except OSError as e:
+            raise ApiError(0, "download_failed", f"{url}: {e}") from None
+    if got == 0:
+        raise ApiError(0, "download_failed", f"{url}: empty response")
+    return dest
+
+
 def submit(
     client: Client,
     videos: list[str],
@@ -278,14 +328,24 @@ def submit(
     folder_id: str | None,
     keep_uploads: bool,
 ) -> list[dict[str, Any]]:
-    """Upload local files and queue one job per video. Stops at the first quota error."""
+    """Upload every video first, then queue one job per video. Stops at the first quota error.
+
+    Jobs never get a `video.url`: URLs are downloaded and uploaded like local files, so an
+    unreachable link or a web page fails here, before a job is created or quota is used.
+    """
     specs = [(v, *video_spec(v)) for v in videos]  # validate every input before spending quota
     entries: list[dict[str, Any]] = []
     for raw, kind, value in specs:
         entry: dict[str, Any] = {"video": raw}
         entries.append(entry)
         try:
-            if kind == "file":
+            if kind == "url":
+                with tempfile.TemporaryDirectory(prefix="juvid-") as tmp:
+                    up = client.upload(download(value, Path(tmp)), folder_id)
+                entry["upload_id"] = up["upload_id"]
+                entry["_created_upload"] = not keep_uploads
+                kind, value = "upload_id", up["upload_id"]
+            elif kind == "file":
                 up = client.upload(value, folder_id)
                 entry["upload_id"] = up["upload_id"]
                 entry["_created_upload"] = not keep_uploads
@@ -306,9 +366,10 @@ def submit(
 
 
 def finish(client: Client, entries: list[dict[str, Any]], videos: list[str]) -> Any:
-    """Delete the temporary uploads of finished jobs and shape the final output."""
+    """Delete the temporary uploads of finished (or never queued) jobs and shape the final output."""
     for entry in entries:
-        if entry.pop("_created_upload", False) and entry.get("job", {}).get("status") in TERMINAL:
+        ended = entry.get("job", {}).get("status") in TERMINAL or "job_id" not in entry
+        if entry.pop("_created_upload", False) and ended:
             try:
                 client.request("DELETE", f"/systemone/uploads/{entry['upload_id']}")
             except ApiError as e:
@@ -494,7 +555,7 @@ def run(args: argparse.Namespace, client_factory: Callable[[], Client]) -> Any:
             bodies = []
             for v in args.video:
                 kind, value = video_spec(v)
-                video = {"upload_id": f"<upload of {value}>"} if kind == "file" else {kind: value}
+                video = {"upload_id": f"<upload of {value}>"} if kind in ("file", "url") else {kind: value}
                 bodies.append({"state": args.state, "video": video, "questions": questions,
                                **({"model": args.model} if args.model else {})})
             return {"dry_run": True, "videos_charged": len(bodies), "requests": bodies}
