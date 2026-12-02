@@ -35,7 +35,7 @@ Videos the service already stores at a public URL → `video.url`. Files only on
 - **Base URL** configurable (`JUVID_API_BASE`, default `https://juvid.ai/api`).
 - **Typed answers:** model the four answer shapes (`noul`, `choice`, `score`, `time`) with the project's typing tools (dataclasses/pydantic, TypeScript types, structs). Handle `partial_failures` — a question can be missing from `answers`.
 - **Errors:**
-  - `429`, `502`, `503`, `504` → retry with exponential backoff and jitter (honor `Retry-After`). Safe for job creation: these are not charged.
+  - `429`, `502`, `503`, `504` → retry with exponential backoff and jitter, never sooner than `Retry-After`. `429 systemone_overloaded` means Juvid is at capacity and `503 systemone_unavailable` a temporary outage; neither creates a job or charges, so resending a create request is safe.
   - Network error after sending a create request → do not blindly resend (a job may exist); surface it or reconcile with `GET /v1/systemone/jobs`.
   - `422 quota_exceeded_videos` → stop and alert; never retry in a loop.
   - `400 systemone_invalid_request` → a bug in the questions; log `detail`, do not retry.

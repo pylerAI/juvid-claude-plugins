@@ -12,7 +12,7 @@ The script is `${CLAUDE_SKILL_DIR}/scripts/juvid.py` (Python 3.9+, standard libr
 ## Rules
 
 - **Never print, log, echo or write the API key anywhere**, including files, commits, command lines and your replies. The script reads it from `JUVID_API_KEY` itself; do not pass it as an argument.
-- **Quota:** every video in `ask` uses one video from the user's quota (a `text` request also uses one). Requests that get no answer (`400`, `404`, `503`, a `failed` job) are not charged. Before running, tell the user how many videos will be charged and get a yes. For a single video they clearly asked about, one short line is enough ("This uses 1 video from your Juvid quota — go ahead?"). Never retry a whole batch on your own.
+- **Quota:** every video in `ask` uses one video from the user's quota (a `text` request also uses one). Requests that get no answer (`400`, `404`, `429`, `503`, a `failed` job) are not charged. Before running, tell the user how many videos will be charged and get a yes. For a single video they clearly asked about, one short line is enough ("This uses 1 video from your Juvid quota — go ahead?"). Never retry a whole batch on your own.
 - **A yes covers only the videos it was given for.** A message that gives a new video — including a replacement for one that failed, and even "use this one instead" right after you mentioned the cost — is not a yes. In that turn, run nothing that charges (`--dry-run` is fine): say how many videos will be charged, end your turn, and run only after the user's next reply says yes. When a job fails, do not promise to confirm later; just ask for another video.
 
   > User: `/path/clip.webm` — use this one instead.
@@ -105,4 +105,5 @@ For a batch, show a table (one row per video) and save the full JSON to a file s
 | `400 systemone_invalid_request` | The model rejected the questions; `detail` says why. Fix the questions and ask before re-running. |
 | `404` | The URL, upload or video id is not reachable or not in the user's organization. |
 | Job `failed` | Report `error`. It was not charged. |
-| `503` | The script already retried with backoff. Tell the user Juvid is busy and to try again later. |
+| `429 systemone_overloaded` | Juvid is at capacity. The script already waited `Retry-After` and retried. Tell the user Juvid is busy, nothing was charged, and to try again in a few minutes. |
+| `503 systemone_unavailable` | Temporary outage. The script already retried with backoff. Tell the user nothing was charged and to try again later. |
