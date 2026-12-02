@@ -74,9 +74,12 @@ class FakeApi:
                 body = self.rfile.read(length) if length else b""
                 api.calls.append({"method": method, "path": self.path, "headers": dict(self.headers),
                                   "body": body, "length": length})
-                status, payload = api.respond(method, self.path, self.headers, body)
+                # A scripted response may carry a third element: extra response headers.
+                status, payload, *extra = api.respond(method, self.path, self.headers, body)
                 raw = b"" if payload is None else json.dumps(payload).encode()
                 self.send_response(status)
+                for name, value in (extra[0] if extra else {}).items():
+                    self.send_header(name, value)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
@@ -225,6 +228,17 @@ class JuvidCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(self.posts("/systemone/jobs")), 2)
         self.assertEqual(self.sleeps[0], 1.0)
+
+    def test_retries_429_after_retry_after_then_succeeds(self):
+        """At capacity Juvid answers 429 systemone_overloaded with Retry-After (PF-6821)."""
+        self.api.script[("POST", "/api/v1/systemone/jobs")] = [
+            (429, {"detail": "at capacity", "code": "systemone_overloaded"}, {"Retry-After": "15"})
+        ]
+        code, out = self.run_cli("ask", "--video", self.url("a.mp4"), "--questions", QUESTIONS)
+        self.assertEqual(code, 0)
+        self.assertEqual(out["job"]["status"], "succeeded")
+        self.assertEqual(len(self.posts("/systemone/jobs")), 2)
+        self.assertEqual(self.sleeps[0], 15.0)
 
     def test_quota_exceeded_stops_batch(self):
         self.api.script[("POST", "/api/v1/systemone/jobs")] = [

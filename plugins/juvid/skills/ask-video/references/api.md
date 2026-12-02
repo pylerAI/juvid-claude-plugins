@@ -8,7 +8,7 @@ Errors use `{"detail": "...", "code": "..."}`. `code` is stable; `detail` is for
 
 ## Quota
 
-Each `POST /v1/systemone` and each `POST /v1/systemone/jobs` uses one video from the organization's quota. A request that gets no answer — `400`, `404`, `503`, or a job that ends `failed` — is not charged or is returned. Uploading is free.
+Each `POST /v1/systemone` and each `POST /v1/systemone/jobs` uses one video from the organization's quota. A request that gets no answer — `400`, `404`, `429`, `503`, or a job that ends `failed` — is not charged or is returned. Uploading is free.
 
 | Status / code | Meaning |
 |---|---|
@@ -54,7 +54,8 @@ Body: the shared body. Returns `200`:
 |---|---|
 | `400 systemone_invalid_request` | The model rejected the request; `detail` says why. Not charged. |
 | `404 systemone_model_not_found` | `model` is not served. Not charged. |
-| `503` | Temporarily unavailable. Not charged. Retry with backoff. |
+| `429 systemone_overloaded` | At capacity. Not charged. Wait `Retry-After` seconds, then retry with backoff. |
+| `503 systemone_unavailable` | Temporarily unavailable. Not charged. Wait `Retry-After` seconds, then retry with backoff. |
 
 ## `POST /v1/systemone/jobs` — video, asynchronous
 
@@ -74,6 +75,8 @@ Body: the shared body plus
 - `video_id` — a video in your library
 
 Returns `202 {"job_id": "...", "status": "queued"}`. With `callback_url`, the finished job is POSTed there. Treat the callback as a hint: fetch `GET /jobs/{job_id}` before trusting its content, and keep polling as a fallback in case the callback never arrives.
+
+`429 systemone_overloaded` (at capacity) and `503 systemone_unavailable` (temporary outage) mean no job was created and nothing was charged: wait `Retry-After` seconds and send the same request again.
 
 ## `GET /v1/systemone/jobs/{job_id}`
 
