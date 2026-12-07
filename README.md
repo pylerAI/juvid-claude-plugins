@@ -31,7 +31,7 @@ Each video Claude asks about uses one video from your Juvid quota. Claude tells 
 
 ## Privacy
 
-Videos and questions go to the Juvid API under your key. Local files are uploaded to your organization's Juvid storage and deleted after the job unless you ask to keep them. See the [privacy policy](https://juvid.ai/privacy).
+Videos and questions go to the Juvid API under your key. Local files and video links are uploaded to your organization's Juvid storage first (uploading uses no quota) and stay there so you can ask about them again; Claude deletes them only when you ask. See the [privacy policy](https://juvid.ai/privacy).
 
 ## Development
 
