@@ -7,11 +7,21 @@ const BASE = `${(process.env.JUVID_API_BASE ?? "https://juvid.ai/api").replace(/
 const RETRY = new Set([429, 502, 503, 504]);
 
 export type Segment = { start: number; end: number; score: number };
+export type Slot = { start: number; end: number; p: number };
 export type Answer =
   | { type: "noul"; noul: number }
   | { type: "choice"; choice: string; probabilities: Record<string, number>; confidence?: number }
   | { type: "score"; score: number; legend: Record<string, string>; probabilities: Record<string, number>; confidence?: number }
-  | { type: "time"; presence: number; best: Segment | null; segments: Segment[]; resolution_s?: number };
+  | {
+      type: "time";
+      presence: number;
+      // Default output. Absent when the question sets `output: "slots"`.
+      best?: Segment | null;
+      segments?: Segment[];
+      // Only with `output: "slots"`: the probability for each slot, in time order.
+      slots?: Slot[];
+      resolution_s?: number;
+    };
 
 export type Job = {
   job_id: string;

@@ -33,7 +33,7 @@ Videos the service already stores at a public URL → `video.url`. Files only on
 
 - **Secrets:** read `JUVID_API_KEY` from configuration. Never hard-code it, log it, put it in URLs, or commit it. Add it to `.env.example` (empty) if the project has one.
 - **Base URL** configurable (`JUVID_API_BASE`, default `https://juvid.ai/api`).
-- **Typed answers:** model the four answer shapes (`noul`, `choice`, `score`, `time`) with the project's typing tools (dataclasses/pydantic, TypeScript types, structs). Handle `partial_failures` — a question can be missing from `answers`.
+- **Typed answers:** model the four answer shapes (`noul`, `choice`, `score`, `time`) with the project's typing tools (dataclasses/pydantic, TypeScript types, structs). A `time` answer has `best`/`segments` by default, or `slots` (`[{start, end, p}]`) when the question sets `"output": "slots"`; make those fields optional. Handle `partial_failures` — a question can be missing from `answers`.
 - **Errors:**
   - `429`, `502`, `503`, `504` → retry with exponential backoff and jitter, never sooner than `Retry-After`. `429 systemone_overloaded` means Juvid is at capacity and `503 systemone_unavailable` a temporary outage; neither creates a job or charges, so resending a create request is safe.
   - Network error after sending a create request → do not blindly resend (a job may exist); surface it or reconcile with `GET /v1/systemone/jobs`.

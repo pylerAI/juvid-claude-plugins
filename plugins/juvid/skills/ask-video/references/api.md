@@ -29,15 +29,18 @@ Each `POST /v1/systemone` and each `POST /v1/systemone/jobs` uses one video from
 
 - 1–64 questions. Ids are yours; they are not shown to the model and come back as answer keys.
 - Unknown question fields are passed to the model unchanged.
+- `output` (`time` only): `"segments"` (default) answers with `best` and `segments`; `"slots"` answers with `slots`, the probability for each slot, so you can cut segments with your own threshold. A model that does not support `slots` rejects the request with `400` (not charged).
 
 | Type | `criteria` | Answer |
 |---|---|---|
 | `noul` | optional `{"true": "...", "false": "..."}` | `{"type": "noul", "noul": 0.93}` — probability of yes |
 | `choice` | required: `{"option": "description" \| null, ...}` (1–255 options) | `{"type": "choice", "choice": "news", "probabilities": {...}, "confidence": 0.8}` |
 | `score` | required: list of 2–10 level descriptions, lowest first | `{"type": "score", "score": 0.80, "legend": {"0": "calm", "1": "uneasy", "2": "dangerous"}, "probabilities": {"0": 0.33, "1": 0.54, "2": 0.13}, "confidence": 0.31}` — `score` is the probability-weighted level (a float from 0 to levels−1), not an index; the most likely level is the argmax of `probabilities` |
-| `time` | optional; video jobs only | `{"type": "time", "presence": 0.9997, "best": {"start": 0.0, "end": 10.0, "score": 0.82} \| null, "segments": [{"start": 0.0, "end": 9.0, "score": 0.82}], "resolution_s": 1.0}` — seconds; `segments` may be empty and `best` null when nothing is found |
+| `time` | optional; video jobs only | Default: `{"type": "time", "presence": 0.9997, "best": {"start": 0.0, "end": 10.0, "score": 0.82} \| null, "segments": [{"start": 0.0, "end": 9.0, "score": 0.82}], "resolution_s": 1.0}` — seconds; each segment is roughly a run of slots above 0.5 (the server may bridge a short dip); `segments` may be empty and `best` null when nothing is found. With `"output": "slots"`: `{"type": "time", "presence": 0.92, "slots": [{"start": 0.0, "end": 0.976, "p": 0.92}, ...], "resolution_s": 0.976}` — every slot in time order, no `best` or `segments` |
 
 `probabilities` of `choice` sum to about 1 over the options; `confidence` is optional.
+
+`resolution_s` is the slot length in seconds, the precision of every boundary. It is close to but not exactly 1, so slot boundaries drift from whole seconds over a long video.
 
 ## `POST /v1/systemone` — synchronous, no video
 

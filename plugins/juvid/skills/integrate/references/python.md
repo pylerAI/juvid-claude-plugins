@@ -83,7 +83,20 @@ class JuvidClient:
 
 
 def time_segments(answer: dict[str, Any]) -> list[Segment]:
-    return [Segment(**s) for s in answer.get("segments", [])]
+    return [Segment(**s) for s in answer.get("segments") or []]
+
+
+def runs_above(answer: dict[str, Any], threshold: float) -> list[tuple[float, float]]:
+    """Cut your own segments from a `time` answer asked with `"output": "slots"`."""
+    runs: list[tuple[float, float]] = []
+    for s in answer.get("slots") or []:
+        if s["p"] < threshold:
+            continue
+        if runs and abs(runs[-1][1] - s["start"]) < 1e-3:
+            runs[-1] = (runs[-1][0], s["end"])
+        else:
+            runs.append((s["start"], s["end"]))
+    return runs
 ```
 
 Reading answers:
