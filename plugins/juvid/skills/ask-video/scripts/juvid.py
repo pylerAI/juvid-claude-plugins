@@ -9,10 +9,10 @@ Environment:
   JUVID_API_BASE  optional. Defaults to https://juvid.ai/api
 
 Commands:
-  ask       ask questions about one or more videos (URL, local file, upload:<id>, video:<id>)
+  upload    upload local files or video URLs and print their upload ids (free, no quota)
+  ask       ask questions about uploaded videos (upload:<id> or video:<id>; one video of quota each)
   wait      wait on a batch started with `ask --no-wait`, a bounded time per call
   text      ask questions about text, synchronously (no video)
-  upload    upload a local video file and print its upload_id (ask uploads every video first)
   job       get | list | wait
   uploads   list | delete
   folders   list | create | delete
@@ -26,6 +26,7 @@ import json
 import mimetypes
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -36,7 +37,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-VERSION = "0.1.6"
+VERSION = "0.1.8"
 DEFAULT_BASE = "https://juvid.ai/api"
 KEY_URL = "https://juvid.ai/console/api-keys"
 USER_AGENT = f"juvid-claude-plugin/{VERSION}"
@@ -55,7 +56,9 @@ DEFAULT_STATE = "A video submitted for review."
 RETRY_STATUSES = {429, 502, 503, 504}
 TERMINAL = {"succeeded", "failed"}
 CHUNK = 1024 * 1024
-BATCH_DIR = Path(tempfile.gettempdir()) / "juvid-batches"
+# Overridable so a background upload worker shares the caller's batch directory.
+BATCH_DIR = Path(os.environ.get("JUVID_BATCH_DIR") or Path(tempfile.gettempdir()) / "juvid-batches")
+MB = 1024 * 1024
 BATCH_ID = re.compile(r"^[0-9a-f]{12}$")
 
 
@@ -153,7 +156,12 @@ class Client:
                 raise ApiError(0, "network_error", str(e.reason)) from None
         raise AssertionError("unreachable")
 
-    def upload(self, path: Path, folder_id: str | None = None) -> dict[str, Any]:
+    def upload(
+        self,
+        path: Path,
+        folder_id: str | None = None,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> dict[str, Any]:
         """Multipart upload streamed from disk. The API requires Content-Length."""
         boundary = uuid.uuid4().hex
         name = path.name.replace('"', "%22").replace("\r", "").replace("\n", "")
@@ -186,14 +194,13 @@ class Client:
                 conn.putheader(k, v)
             conn.endheaders()
             conn.send(head)
-            sent, next_report = 0, 0.25
+            sent = 0
             with path.open("rb") as f:
                 while chunk := f.read(CHUNK):
                     conn.send(chunk)
                     sent += len(chunk)
-                    if size and sent / size >= next_report:
-                        log(f"uploading {path.name}: {int(100 * sent / size)}%")
-                        next_report += 0.25
+                    if progress:
+                        progress(sent, size)
             conn.send(tail)
             resp = conn.getresponse()
             raw = resp.read()
@@ -258,23 +265,39 @@ def load_questions(value: str) -> dict[str, Any]:
     return questions
 
 
-def video_spec(spec: str) -> tuple[str, Any]:
-    """Classify a --video value. Returns (kind, value); kind 'file' carries a Path."""
+def upload_source(spec: str) -> tuple[str, Any]:
+    """Classify an `upload` argument. Returns ("url", str) or ("file", Path)."""
     if spec.startswith(("http://", "https://")):
         return "url", spec
-    if spec.startswith("upload:"):
-        return "upload_id", spec[len("upload:") :]
-    if spec.startswith("video:"):
-        return "video_id", spec[len("video:") :]
     p = Path(spec).expanduser()
     if p.is_file():
         if p.suffix.lower() not in VIDEO_EXTS:
             raise UsageError(f"{spec}: unsupported file type (use {', '.join(sorted(VIDEO_EXTS))})")
         return "file", p
-    raise UsageError(f"{spec}: not an http(s) URL, upload:<id>, video:<id> or an existing file")
+    raise UsageError(f"{spec}: not an http(s) URL or an existing file")
 
 
-def download(url: str, dest_dir: Path, *, timeout: float = 300) -> Path:
+def job_video(spec: str) -> dict[str, str]:
+    """Turn an `ask --video` value into the job's `video` object. Only stored videos are accepted.
+
+    Analysis is a separate step from upload: a file or URL must go through `upload` first,
+    so a failed download or upload never reaches the step that uses quota.
+    """
+    for prefix, key in (("upload:", "upload_id"), ("video:", "video_id")):
+        if spec.startswith(prefix) and spec[len(prefix) :]:
+            return {key: spec[len(prefix) :]}
+    if spec.startswith(("http://", "https://")) or Path(spec).expanduser().exists():
+        raise UsageError(f"{spec}: upload it first with `upload {spec}`, then ask with --video upload:<upload_id>")
+    raise UsageError(f"{spec}: --video takes upload:<upload_id> or video:<video_id>")
+
+
+def download(
+    url: str,
+    dest_dir: Path,
+    *,
+    timeout: float = 300,
+    progress: Callable[[int, int], None] | None = None,
+) -> Path:
     """Download a video URL to dest_dir so it can be uploaded. Never sends the API key.
 
     Fails with `download_failed` before anything is uploaded or charged when the URL
@@ -301,20 +324,125 @@ def download(url: str, dest_dir: Path, *, timeout: float = 300) -> Path:
                            "use a direct link to a video file")
         dest = dest_dir / name
         total = int(resp.headers.get("Content-Length") or 0)
-        got, next_report = 0, 0.25
+        got = 0
         try:
             with dest.open("wb") as f:
                 while chunk := resp.read(CHUNK):
                     f.write(chunk)
                     got += len(chunk)
-                    if total and got / total >= next_report:
-                        log(f"downloading {name}: {int(100 * got / total)}%")
-                        next_report += 0.25
+                    if progress:
+                        progress(got, total)
         except OSError as e:
             raise ApiError(0, "download_failed", f"{url}: {e}") from None
     if got == 0:
         raise ApiError(0, "download_failed", f"{url}: empty response")
     return dest
+
+
+class Progress:
+    """Turn byte counts into progress: a stderr line for people, and `on_update` for `upload --no-wait`.
+
+    On a terminal the line is redrawn in place; otherwise a line is written every few seconds.
+    """
+
+    def __init__(
+        self,
+        phase: str,
+        video: str,
+        *,
+        index: int = 1,
+        count: int = 1,
+        on_update: Callable[[dict[str, Any]], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.phase, self.video, self.index, self.count = phase, video, index, count
+        self.on_update, self.clock = on_update, clock
+        self.tty = sys.stderr.isatty()
+        self.every = 0.5 if self.tty else 5.0
+        self.start = clock()
+        self.last = float("-inf")
+
+    def info(self, done: int, total: int) -> dict[str, Any]:
+        elapsed = max(self.clock() - self.start, 1e-6)
+        rate = done / elapsed
+        out: dict[str, Any] = {"phase": self.phase, "video": self.video, "index": self.index,
+                               "count": self.count, "done_mb": round(done / MB, 1),
+                               "mb_per_s": round(rate / MB, 1)}
+        if total:
+            out["total_mb"] = round(total / MB, 1)
+            out["percent"] = min(100, int(100 * done / total))
+            out["eta_s"] = int((total - done) / rate) if rate > 0 else None
+        return out
+
+    @staticmethod
+    def line(info: dict[str, Any]) -> str:
+        name = Path(urllib.parse.urlsplit(info["video"]).path).name or info["video"]
+        head = f"{info['phase']} {name}" + (f" [{info['index']}/{info['count']}]" if info["count"] > 1 else "")
+        if "percent" not in info:
+            return f"{head}: {info['done_mb']} MB ({info['mb_per_s']} MB/s)"
+        eta = info.get("eta_s")
+        left = f", ~{eta // 60}m {eta % 60:02d}s left" if eta is not None and info["percent"] < 100 else ""
+        return (f"{head}: {info['percent']}% ({info['done_mb']}/{info['total_mb']} MB, "
+                f"{info['mb_per_s']} MB/s{left})")
+
+    def __call__(self, done: int, total: int) -> None:
+        now = self.clock()
+        finished = bool(total) and done >= total
+        if not finished and now - self.last < self.every:
+            return
+        self.last = now
+        info = self.info(done, total)
+        if self.tty:
+            print("\r\033[K" + self.line(info), end="\n" if finished else "", file=sys.stderr, flush=True)
+        else:
+            log(self.line(info))
+        if self.on_update:
+            self.on_update(info)
+
+
+def upload_videos(
+    client: Client,
+    sources: list[str],
+    *,
+    folder_id: str | None,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
+) -> Any:
+    """Upload local files and video URLs, one upload per source. Uploading uses no quota.
+
+    URLs are downloaded without the API key and uploaded like local files, so an unreachable
+    link or a web page fails here with `download_failed`. Uploads are kept until someone deletes
+    them (`uploads delete`); they count against the organization's upload storage limit.
+    Stops at `systemone_upload_limit_reached`: every later upload would fail the same way.
+    """
+    specs = [(s, *upload_source(s)) for s in sources]  # validate every input before uploading
+    entries: list[dict[str, Any]] = []
+    for i, (raw, kind, value) in enumerate(specs, 1):
+        entry: dict[str, Any] = {"video": raw}
+        entries.append(entry)
+
+        def tracker(phase: str) -> Progress:
+            return Progress(phase, raw, index=i, count=len(specs), on_update=on_progress)
+
+        try:
+            if kind == "url":
+                with tempfile.TemporaryDirectory(prefix="juvid-") as tmp:
+                    path = download(value, Path(tmp), progress=tracker("downloading"))
+                    up = client.upload(path, folder_id, progress=tracker("uploading"))
+            else:
+                up = client.upload(value, folder_id, progress=tracker("uploading"))
+            entry.update({"upload_id": up["upload_id"], "ref": f"upload:{up['upload_id']}",
+                          "filename": up.get("filename"), "size_bytes": up.get("size_bytes")})
+            log(f"uploaded {raw} as upload:{up['upload_id']}")
+        except ApiError as e:
+            entry["error"] = e.as_dict()["error"]
+            if e.code == "systemone_upload_limit_reached":
+                break
+    if len(sources) == 1:
+        return entries[0]
+    out: dict[str, Any] = {"uploads": entries}
+    if len(entries) < len(sources):
+        out["skipped"] = sources[len(entries) :]
+    return out
 
 
 def submit(
@@ -325,36 +453,19 @@ def submit(
     state: str,
     model: str | None,
     callback_url: str | None,
-    folder_id: str | None,
-    keep_uploads: bool,
 ) -> list[dict[str, Any]]:
-    """Upload every video first, then queue one job per video. Stops at the first quota error.
-
-    Jobs never get a `video.url`: URLs are downloaded and uploaded like local files, so an
-    unreachable link or a web page fails here, before a job is created or quota is used.
-    """
-    specs = [(v, *video_spec(v)) for v in videos]  # validate every input before spending quota
+    """Queue one job per uploaded video. Stops at the first quota error."""
+    specs = [(v, job_video(v)) for v in videos]  # validate every input before spending quota
     entries: list[dict[str, Any]] = []
-    for raw, kind, value in specs:
+    for raw, video in specs:
         entry: dict[str, Any] = {"video": raw}
         entries.append(entry)
+        body: dict[str, Any] = {"state": state, "video": video, "questions": questions}
+        if model:
+            body["model"] = model
+        if callback_url:
+            body["callback_url"] = callback_url
         try:
-            if kind == "url":
-                with tempfile.TemporaryDirectory(prefix="juvid-") as tmp:
-                    up = client.upload(download(value, Path(tmp)), folder_id)
-                entry["upload_id"] = up["upload_id"]
-                entry["_created_upload"] = not keep_uploads
-                kind, value = "upload_id", up["upload_id"]
-            elif kind == "file":
-                up = client.upload(value, folder_id)
-                entry["upload_id"] = up["upload_id"]
-                entry["_created_upload"] = not keep_uploads
-                kind, value = "upload_id", up["upload_id"]
-            body: dict[str, Any] = {"state": state, "video": {kind: value}, "questions": questions}
-            if model:
-                body["model"] = model
-            if callback_url:
-                body["callback_url"] = callback_url
             accepted = client.request("POST", "/systemone/jobs", body)
             entry["job_id"] = accepted["job_id"]
             log(f"queued job {accepted['job_id']} for {raw}")
@@ -365,16 +476,8 @@ def submit(
     return entries
 
 
-def finish(client: Client, entries: list[dict[str, Any]], videos: list[str]) -> Any:
-    """Delete the temporary uploads of finished (or never queued) jobs and shape the final output."""
-    for entry in entries:
-        ended = entry.get("job", {}).get("status") in TERMINAL or "job_id" not in entry
-        if entry.pop("_created_upload", False) and ended:
-            try:
-                client.request("DELETE", f"/systemone/uploads/{entry['upload_id']}")
-            except ApiError as e:
-                log(f"could not delete upload {entry['upload_id']}: {e}")
-        entry.pop("_created_upload", None)
+def finish(entries: list[dict[str, Any]], videos: list[str]) -> Any:
+    """Shape the final output. Uploads are left in place so they can be asked about again."""
     skipped = videos[len(entries) :]
     if len(videos) == 1:
         return entries[0]
@@ -421,12 +524,92 @@ def _progress(batch: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def start_upload(sources: list[str], *, folder_id: str | None) -> dict[str, Any]:
+    """Upload in a detached worker process and return at once; follow with `wait <batch>`.
+
+    The worker inherits the environment (the API key never goes on its command line) and
+    writes its progress and final result to the batch file; `wait` only reads that file.
+    """
+    for s in sources:
+        upload_source(s)  # fail fast on a bad path, before starting anything
+    batch = {"batch": uuid.uuid4().hex[:12], "kind": "upload", "submitted_at": time.time(),
+             "sources": sources, "folder_id": folder_id, "progress": None}
+    _save_batch(batch)
+    env = {**os.environ, "JUVID_BATCH_DIR": str(BATCH_DIR)}
+    # Only the worker writes the batch file from here on (it records its own pid), so the two
+    # processes never overwrite each other.
+    subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "_upload-worker", batch["batch"]],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env=env, start_new_session=True,
+    )
+    return _upload_progress(batch)
+
+
+def upload_worker(client: Client, batch_id: str) -> Any:
+    path = _batch_path(batch_id)
+    batch = json.loads(path.read_text(encoding="utf-8"))
+    batch["pid"] = os.getpid()
+    _save_batch(batch)
+
+    def on_progress(info: dict[str, Any]) -> None:
+        batch["progress"] = info
+        _save_batch(batch)
+
+    try:
+        result = upload_videos(client, batch["sources"], folder_id=batch["folder_id"], on_progress=on_progress)
+    except ApiError as e:
+        result = e.as_dict()
+    batch["result"] = result
+    _save_batch(batch)
+    return result
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _upload_progress(batch: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {"batch": batch["batch"], "kind": "upload", "status": "running",
+                           "elapsed_s": int(time.time() - batch["submitted_at"]),
+                           "progress": batch.get("progress")}
+    if batch.get("progress"):
+        out["line"] = Progress.line(batch["progress"])
+    out["next"] = f"wait {batch['batch']}"
+    return out
+
+
+def _wait_upload(client: Client, path: Path, wait_for: float) -> Any:
+    deadline = time.monotonic() + wait_for
+    while True:
+        batch = json.loads(path.read_text(encoding="utf-8"))
+        if "result" in batch:
+            path.unlink(missing_ok=True)
+            return batch["result"]
+        never_started = "pid" not in batch and time.time() - batch["submitted_at"] > 30
+        if never_started or ("pid" in batch and not _alive(batch["pid"])):
+            path.unlink(missing_ok=True)
+            raise ApiError(0, "upload_worker_died",
+                           "the background upload stopped without a result; run `upload` again")
+        if time.monotonic() >= deadline:
+            return _upload_progress(batch)
+        client.sleep(min(1.0, max(deadline - time.monotonic(), 0.05)))
+
+
 def wait_batch(client: Client, batch_id: str, wait_for: float) -> Any:
-    """Poll a batch for up to `wait_for` seconds. Returns progress, or the final result once every job ended."""
+    """Poll a batch for up to `wait_for` seconds. Returns progress, or the final result once it ended."""
     path = _batch_path(batch_id)
     if not path.is_file():
         raise UsageError(f"no batch {batch_id} on this machine (it may have finished already)")
     batch = json.loads(path.read_text(encoding="utf-8"))
+    if batch.get("kind") == "upload":
+        return _wait_upload(client, path, wait_for)
     deadline = time.monotonic() + wait_for
     interval = 2.0
     while True:
@@ -438,7 +621,7 @@ def wait_batch(client: Client, batch_id: str, wait_for: float) -> Any:
             else:
                 entry["status"] = job["status"]
         if not _pending(batch["entries"]):
-            out = finish(client, batch["entries"], batch["videos"])
+            out = finish(batch["entries"], batch["videos"])
             path.unlink(missing_ok=True)
             return out
         _save_batch(batch)
@@ -456,16 +639,13 @@ def ask(
     state: str,
     model: str | None,
     callback_url: str | None,
-    folder_id: str | None,
-    keep_uploads: bool,
     timeout: float,
     wait: bool,
 ) -> Any:
-    entries = submit(client, videos, questions, state=state, model=model, callback_url=callback_url,
-                     folder_id=folder_id, keep_uploads=keep_uploads)
+    entries = submit(client, videos, questions, state=state, model=model, callback_url=callback_url)
     if not wait:
         if not _pending(entries):
-            return finish(client, entries, videos)
+            return finish(entries, videos)
         batch = {"batch": uuid.uuid4().hex[:12], "submitted_at": time.time(),
                  "videos": videos, "entries": entries}
         _save_batch(batch)
@@ -477,7 +657,7 @@ def ask(
             entry["job"] = client.wait(entry["job_id"], timeout)
         except ApiError as e:
             entry["error"] = e.as_dict()["error"]
-    return finish(client, entries, videos)
+    return finish(entries, videos)
 
 
 # ---------------------------------------------------------------------------
@@ -490,23 +670,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=VERSION)
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    a = sub.add_parser("ask", help="ask questions about videos (one job per video)")
+    u = sub.add_parser("upload", help="upload local files or video URLs (free); prints upload ids for ask")
+    u.add_argument("video", nargs="+", help="local video file or http(s) URL of a video file")
+    u.add_argument("--folder-id")
+    u.add_argument("--no-wait", action="store_true",
+                   help="upload in the background and return a batch id at once; follow with `wait <batch>`")
+
+    uw = sub.add_parser("_upload-worker")  # internal: the background half of `upload --no-wait`
+    uw.add_argument("batch")
+
+    a = sub.add_parser("ask", help="ask questions about uploaded videos (one job, one video of quota each)")
     a.add_argument("--video", action="append", required=True,
-                   help="http(s) URL, local file, upload:<id> or video:<id>; repeat for several videos")
+                   help="upload:<upload_id> or video:<video_id>; repeat for several videos")
     a.add_argument("--questions", required=True, help="JSON object or path to a JSON file")
     a.add_argument("--state", default=DEFAULT_STATE, help="what the questions are about")
     a.add_argument("--model")
     a.add_argument("--callback-url")
-    a.add_argument("--folder-id", help="folder for uploaded local files")
-    a.add_argument("--keep-uploads", action="store_true",
-                   help="keep uploaded local files (default: delete them once the job ends)")
     a.add_argument("--no-wait", action="store_true",
                    help="queue the jobs and return a batch id at once; follow with `wait <batch>`")
     a.add_argument("--timeout", type=float, default=900, help="seconds to wait per job")
     a.add_argument("--dry-run", action="store_true",
                    help="validate input and print the request bodies without calling the API")
 
-    w = sub.add_parser("wait", help="wait on a batch from `ask --no-wait`, at most --for seconds per call")
+    w = sub.add_parser("wait", help="wait on a batch from `upload --no-wait` or `ask --no-wait`, "
+                                    "at most --for seconds per call")
     w.add_argument("batch")
     w.add_argument("--for", dest="wait_for", type=float, default=60,
                    help="seconds to wait in this call before printing progress (default 60)")
@@ -515,10 +702,6 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--state", required=True)
     t.add_argument("--questions", required=True)
     t.add_argument("--model")
-
-    u = sub.add_parser("upload", help="upload a local video file")
-    u.add_argument("path")
-    u.add_argument("--folder-id")
 
     j = sub.add_parser("job").add_subparsers(dest="action", required=True)
     jg = j.add_parser("get")
@@ -552,17 +735,12 @@ def run(args: argparse.Namespace, client_factory: Callable[[], Client]) -> Any:
     if args.cmd == "ask":
         questions = load_questions(args.questions)
         if args.dry_run:
-            bodies = []
-            for v in args.video:
-                kind, value = video_spec(v)
-                video = {"upload_id": f"<upload of {value}>"} if kind in ("file", "url") else {kind: value}
-                bodies.append({"state": args.state, "video": video, "questions": questions,
-                               **({"model": args.model} if args.model else {})})
+            bodies = [{"state": args.state, "video": job_video(v), "questions": questions,
+                       **({"model": args.model} if args.model else {})} for v in args.video]
             return {"dry_run": True, "videos_charged": len(bodies), "requests": bodies}
         return ask(
             client_factory(), args.video, questions,
             state=args.state, model=args.model, callback_url=args.callback_url,
-            folder_id=args.folder_id, keep_uploads=args.keep_uploads,
             timeout=args.timeout, wait=not args.no_wait,
         )
     client = client_factory()
@@ -574,10 +752,11 @@ def run(args: argparse.Namespace, client_factory: Callable[[], Client]) -> Any:
             body["model"] = args.model
         return client.request("POST", "/systemone", body)
     if args.cmd == "upload":
-        path = Path(args.path).expanduser()
-        if video_spec(str(path))[0] != "file":
-            raise UsageError(f"{args.path}: not a local file")
-        return client.upload(path, args.folder_id)
+        if args.no_wait:
+            return start_upload(args.video, folder_id=args.folder_id)
+        return upload_videos(client, args.video, folder_id=args.folder_id)
+    if args.cmd == "_upload-worker":
+        return upload_worker(client, args.batch)
     if args.cmd == "job":
         if args.action == "get":
             return client.request("GET", f"/systemone/jobs/{q(args.job_id, safe='')}")
@@ -610,6 +789,8 @@ def _client_from_env() -> Client:
 def _failed(out: Any) -> bool:
     if not isinstance(out, dict):
         return False
+    if "uploads" in out:
+        return not any("upload_id" in u for u in out["uploads"])
     if "results" in out:
         return not any(r.get("job", {}).get("status") == "succeeded" or
                        ("job_id" in r and "job" not in r and "error" not in r) for r in out["results"])

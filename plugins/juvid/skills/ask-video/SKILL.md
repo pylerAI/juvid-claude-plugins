@@ -1,25 +1,25 @@
 ---
 name: ask-video
-description: Ask questions about a video with the Juvid API and report the answers — when something appears (time ranges), yes/no checks, classification, severity scores and brand-safety checks, for one video or a batch. Accepts a video URL, a local video file (.mp4, .mov, .webm, .mkv, .m4v), or an id from the user's Juvid library. Use when someone asks things like "when does the product show up in this video?", "is this video brand safe?", "what is this video about?", "score these 20 videos for violence", or mentions Juvid. Needs JUVID_API_KEY. Each video asked about uses one video from the user's Juvid quota.
+description: Ask questions about a video with the Juvid API and report the answers — when something appears (time ranges), yes/no checks, classification, severity scores and brand-safety checks, for one video or a batch. Accepts a video URL, a local video file (.mp4, .mov, .webm, .mkv, .m4v), or an id from the user's Juvid library; files and URLs are uploaded first (free) and can be asked about again without re-uploading. Use when someone asks things like "when does the product show up in this video?", "is this video brand safe?", "what is this video about?", "score these 20 videos for violence", or mentions Juvid. Needs JUVID_API_KEY. Each video analyzed uses one video from the user's Juvid quota; uploading uses none.
 ---
 
 # Ask Juvid about a video
 
-Turn the user's request into Juvid questions, run them with the bundled script, and explain the answers in plain words.
+Turn the user's request into Juvid questions, upload the video, run the questions on it with the bundled script, and explain the answers in plain words. Upload and analysis are two separate steps: uploading is free, and only analysis uses quota.
 
 The script is `${CLAUDE_SKILL_DIR}/scripts/juvid.py` (Python 3.9+, standard library only). Run it with `python3`. It prints JSON on stdout and progress on stderr. Full API details are in [references/api.md](references/api.md); ready-made question sets are in [references/examples/](references/examples/).
 
 ## Rules
 
 - **Never print, log, echo or write the API key anywhere**, including files, commits, command lines and your replies. The script reads it from `JUVID_API_KEY` itself; do not pass it as an argument.
-- **Quota:** every video in `ask` uses one video from the user's quota (a `text` request also uses one). Requests that get no answer (`400`, `404`, `429`, `503`, a `failed` job) are not charged. Before running, tell the user how many videos will be charged and get a yes. For a single video they clearly asked about, one short line is enough ("This uses 1 video from your Juvid quota — go ahead?"). Never retry a whole batch on your own.
-- **A yes covers only the videos it was given for.** A message that gives a new video — including a replacement for one that failed, and even "use this one instead" right after you mentioned the cost — is not a yes. In that turn, run nothing that charges (`--dry-run` is fine): say how many videos will be charged, end your turn, and run only after the user's next reply says yes. When a job fails, do not promise to confirm later; just ask for another video.
+- **Quota:** every video in `ask` uses one video from the user's quota (a `text` request also uses one). `upload` uses none. Requests that get no answer (`400`, `404`, `429`, `503`, a `failed` job) are not charged. Before `ask`, tell the user how many videos will be charged and get a yes. For a single video they clearly asked about, one short line is enough ("This uses 1 video from your Juvid quota — go ahead?"). Never retry a whole batch on your own.
+- **A yes covers only the videos it was given for.** A message that gives a new video — including a replacement for one that failed, and even "use this one instead" right after you mentioned the cost — is not a yes. In that turn, run nothing that charges (`upload` and `--dry-run` are fine): say how many videos will be charged, end your turn, and run `ask` only after the user's next reply says yes. When a job fails, do not promise to confirm later; just ask for another video.
 
   > User: `/path/clip.webm` — use this one instead.
   > You: This uses 1 video from your Juvid quota — go ahead?
   > User: yes
   > *(now run)*
-- Do not upload files the user did not point to. Do not delete uploads, folders or jobs the user did not ask you to delete (the script removes only the temporary uploads it made itself).
+- Upload only the files and links the user pointed to. Uploads stay in the user's Juvid storage after analysis so they can be asked about again; the script never deletes them. Delete uploads, folders or jobs only when the user asks.
 
 ## 1. Check the key
 
@@ -53,35 +53,61 @@ Example:
 
 Save larger question sets to a temporary file and pass its path.
 
-## 3. Run
+## 3. Upload (free)
 
-Pick the video form:
+Every video is uploaded to Juvid first; `ask` takes only stored videos. Skip this step for a video that already has an id:
 
-Every video is uploaded to Juvid before its job is created; jobs never take a URL directly.
+- `upload:<upload_id>` from an earlier `upload` in this conversation, or one the user gives. To ask new questions about a video you already uploaded, reuse its id — do not upload it again.
+- `video:<video_id>` from the user's Juvid library.
 
-- Public http(s) **file** URL → pass it as is. The script downloads it, uploads it, runs the job and deletes the upload afterwards (`--keep-uploads` to keep it). A web page that only embeds a video (a YouTube watch page, for example) fails with `download_failed` before anything is charged; say so and ask for a file or a direct link.
-- Local file → pass the path. The script uploads it, runs the job and deletes the upload afterwards (`--keep-uploads` to keep it).
-- An id from the user's Juvid library → `upload:<upload_id>` or `video:<video_id>`.
+Otherwise upload what the user pointed to:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/juvid.py" upload <file or URL> [<file or URL> ...] [--folder-id <id>]
+```
+
+- Local file → pass the path.
+- Public http(s) **file** URL → pass it as is; the script downloads it, then uploads it. A web page that only embeds a video (a YouTube watch page, for example) fails with `download_failed`; say so and ask for a file or a direct link.
+
+The user sees nothing while a command runs. For a URL, several videos, or a local file larger than about 50 MB, upload in the background and show how far it got:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/juvid.py" upload --no-wait <file or URL> [...]
+python3 "${CLAUDE_SKILL_DIR}/scripts/juvid.py" wait <batch> --for 30
+```
+
+1. `upload --no-wait` returns at once with `"kind": "upload"`, `"status": "running"` and a `batch` id. Tell the user in one line that the upload started.
+2. Run `wait <batch> --for 30`. While it still says `"status": "running"`, pass on its `line` in the user's language — phase, file, percent, MB done/total, speed and time left, for example "Uploading clip.mp4 — 42% (420/1000 MB, 12 MB/s, about 47s left)." With several videos, `[2/5]` says which one. `line` is missing until the first progress arrives; then say only that it is still starting. Run `wait` again.
+3. When it no longer says `"status": "running"`, it is the same result a plain `upload` prints.
+
+A small local file can go through plain `upload` (it waits until done).
+
+The output has `ref` (`upload:<upload_id>`) for each video; several videos come back under `uploads`. Keep the refs: the next step uses them. A video whose upload failed has `error` and is not asked about. Uploading stops at `systemone_upload_limit_reached` and lists the rest under `skipped`.
+
+Then ask for the quota yes (see Rules), naming the videos that uploaded. If the user says no, the uploads stay; offer to delete them with `uploads delete <upload_id>`.
+
+## 4. Ask (uses quota)
 
 Jobs take from seconds to several minutes, and the user sees nothing while a command runs. So queue first, then wait in short steps and tell the user how it is going between them:
 
 ```bash
-python3 "${CLAUDE_SKILL_DIR}/scripts/juvid.py" ask --no-wait --video <video> --questions '<json or file>' [--state "<context>"]
+python3 "${CLAUDE_SKILL_DIR}/scripts/juvid.py" ask --no-wait --video upload:<upload_id> --questions '<json or file>' [--state "<context>"]
 python3 "${CLAUDE_SKILL_DIR}/scripts/juvid.py" wait <batch> --for 60
 ```
 
-1. `ask --no-wait` downloads URLs, uploads every video, queues the jobs and returns with `"status": "running"`, a `batch` id, and `done`/`total`. Before it, for a video larger than about 100 MB, say the upload may take a while. After it, tell the user in one line that the video was accepted and is being analyzed.
+1. `ask --no-wait` queues the jobs and returns with `"status": "running"`, a `batch` id, and `done`/`total`. Tell the user in one line that the video is being analyzed.
 2. Run `wait <batch> --for 60`. While the output still says `"status": "running"`, write one short progress line in the user's language — elapsed time from `elapsed_s` and `done`/`total`, for example "Still analyzing — 1 min so far (0/1 done)." — then run `wait` again.
-3. When the output no longer says `"status": "running"`, it is the final result: go to step 4. The script has already deleted its temporary uploads.
+3. When the output no longer says `"status": "running"`, it is the final result: go to step 5.
 4. After about 15 minutes of waiting, stop and tell the user the job is still running on Juvid; they can ask you to check again later (`wait <batch>` on this machine, or `job get <job_id>`). Do not queue it again.
 
+- `--video` takes only `upload:<id>` or `video:<id>`; a file path or URL is rejected with a `usage_error` telling you to upload it first.
 - Several videos: repeat `--video`. The script queues every job first, then `wait` follows all of them. It stops queueing when the quota runs out and lists the rest under `skipped`.
 - `--dry-run` validates the input and shows how many videos would be charged without calling the API. Use it when you are unsure the questions are right.
 - Text only, no video: `text --state "<the text>" --questions '<json>'` (synchronous; `time` questions are not allowed).
 
-Other commands: `job get|wait|list`, `upload <path>`, `uploads list|delete`, `folders list|create|delete`. Run with `--help` for options.
+Other commands: `job get|wait|list`, `uploads list|delete`, `folders list|create|delete`. Run with `--help` for options.
 
-## 4. Report
+## 5. Report
 
 Read `job.result.answers` (or `results[].job.result.answers` for a batch). Lead with the direct answer to what the user asked, then the supporting numbers:
 
@@ -99,9 +125,10 @@ For a batch, show a table (one row per video) and save the full JSON to a file s
 | `missing_api_key` | Step 1. |
 | `401` / `403` | Key is wrong, expired or revoked. Ask the user to create a new one in the console. |
 | `422 quota_exceeded_videos` | Quota used up. Do not retry. Point to https://juvid.ai/pricing. |
-| `422 systemone_upload_limit_reached` | The organization's upload storage is full. Offer to list them with `uploads list` and delete ones the user picks. |
+| `422 systemone_upload_limit_reached` | The organization's upload storage is full. Offer to list uploads with `uploads list` and delete ones the user picks, then upload again. |
 | `413` | File is over the upload size limit. Suggest trimming or compressing it. |
-| `download_failed` | The URL could not be fetched or is not a video file (a web page, for example). Nothing was charged. Ask for a direct link to the video file or the file itself. |
+| `upload_worker_died` | The background upload stopped without a result (the machine slept or the process was killed). Nothing was charged. Run `upload` again. |
+| `download_failed` | The URL could not be fetched or is not a video file (a web page, for example). Nothing was uploaded or charged. Ask for a direct link to the video file or the file itself. |
 | `400 systemone_invalid_request` | The model rejected the questions; `detail` says why. Fix the questions and ask before re-running. |
 | `404` | The URL, upload or video id is not reachable or not in the user's organization. |
 | Job `failed` | Report `error`. It was not charged. |

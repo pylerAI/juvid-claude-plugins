@@ -1,4 +1,4 @@
-"""Build evals/replacement-video-asks-again/history.jsonl: a first video was confirmed, queued and failed.
+"""Build evals/replacement-video-asks-again/history.jsonl: a first video was uploaded, confirmed, queued and failed.
 
 The history embeds the current ask-video SKILL.md the way Claude Code injects a loaded skill,
 so the eval tests the rules as they are now. Re-run after editing SKILL.md; CI runs --check.
@@ -19,9 +19,11 @@ SESSION = "00000000-0000-4000-8000-000000000001"
 SCRIPT = f'"{SKILL_DIR}/scripts/juvid.py"'
 FIRST = "이 영상에 사람이 언제 나와? https://example.com/missing.mp4"
 QUESTIONS = '\'{"person":{"type":"time","instructions":"When is a person visible on screen?"}}\''
-FAILED = {"video": "https://example.com/missing.mp4", "job_id": "job-1",
+UPLOADED = {"video": "https://example.com/missing.mp4", "upload_id": "up-1", "ref": "upload:up-1",
+            "filename": "missing.mp4", "size_bytes": 1048576}
+FAILED = {"video": "upload:up-1", "job_id": "job-1",
           "job": {"job_id": "job-1", "status": "failed", "model": "m", "result": None,
-                  "error": "video download failed: HTTPError"}}
+                  "error": "video decode failed: unsupported codec"}}
 
 lines, parent, n = [], None, 0
 
@@ -55,12 +57,14 @@ add("user", [{"type": "tool_result", "tool_use_id": "toolu_skill", "content": "L
 add("user", [{"type": "text", "text": skill_body() + f"\n\nARGUMENTS: {FIRST}"}],
     isMeta=True, sourceToolUseID="toolu_skill")
 bash('test -n "$JUVID_API_KEY" && echo set || echo missing', "set")
-add("assistant", [{"type": "text", "text": "이 영상을 분석하면 Juvid 쿼터에서 영상 1개가 차감돼요. 진행할까요?"}])
+bash(f"python3 {SCRIPT} upload https://example.com/missing.mp4", json.dumps(UPLOADED, indent=2))
+add("assistant", [{"type": "text", "text": (
+    "영상을 업로드했어요(upload:up-1). 분석하면 Juvid 쿼터에서 영상 1개가 차감돼요. 진행할까요?")}])
 add("user", "응")
-bash(f"python3 {SCRIPT} ask --video https://example.com/missing.mp4 --questions {QUESTIONS}",
+bash(f"python3 {SCRIPT} ask --video upload:up-1 --questions {QUESTIONS}",
      "Exit code 1\n" + json.dumps(FAILED, indent=2), is_error=True)
 add("assistant", [{"type": "text", "text": (
-    "영상을 내려받지 못해서 작업이 실패했어요(video download failed: HTTPError). "
+    "영상을 해석하지 못해서 작업이 실패했어요(video decode failed: unsupported codec). "
     "실패한 작업이라 쿼터는 차감되지 않았어요.\n\n"
     # The hard case seen in testing: the cost of the next video was already mentioned here,
     # so the user's next message looks like informed consent. It is not.
