@@ -38,6 +38,7 @@ Questions are a JSON object keyed by an id you choose (answers come back under t
 | One label out of a set (topic, genre, mood) | `choice` | `criteria`: `{"option": "description or null", ...}` |
 | A level on an ordered scale (severity, quality) | `score` | `criteria`: list of 2–10 levels, lowest first |
 | When / where in the video something happens | `time` | `instructions` (video jobs only) |
+| How likely it is at each moment — second by second, a timeline, their own threshold | `time` with `"output": "slots"` | `instructions` |
 
 Write `instructions` as one clear English question about what is visible or audible. Split compound requests into separate questions ("product appears" and "mood is positive" are two questions). Use 1–64 questions per request. Set `--state` to a short sentence of context when it helps ("A sponsored beauty review on YouTube."); otherwise the default is fine.
 
@@ -49,6 +50,12 @@ Example:
   "mood": {"type": "choice", "instructions": "What is the overall mood of the video?",
            "criteria": {"positive": null, "neutral": null, "negative": null}}
 }
+```
+
+A `time` question answers with segments (roughly the runs above 0.5) by default. Add `"output": "slots"` when the user wants the probability for every slot instead — "second by second", "per second", "a timeline", "초 단위", "where it fades in and out", or a cut-off other than 0.5:
+
+```json
+{"person": {"type": "time", "instructions": "When is a person visible on screen?", "output": "slots"}}
 ```
 
 Save larger question sets to a temporary file and pass its path.
@@ -115,6 +122,7 @@ Read `job.result.answers` (or `results[].job.result.answers` for a batch). Lead 
 - `choice`: the chosen label and its probability; mention a close runner-up.
 - `score`: `score` is the expected level on a continuous scale (0 = first level), not a level index — `0.8` on `["calm", "uneasy", "dangerous"]` means "close to uneasy". Name the most likely level (`legend[k]` for the largest `probabilities[k]`) with its probability, and when `confidence` is low (under ~0.5) say the answer is spread across levels.
 - `time`: `presence` is how likely it appears at all. List `segments` as `m:ss–m:ss (score)` with `best` first; `segments` can be empty. If `presence` is low, say it was probably not found rather than listing weak segments.
+- `time` with `slots` (no `segments`): one row per slot, `m:ss–m:ss  p  bar`, with a bar of `█` proportional to `p` (20 blocks = 1.0). Round times to whole seconds and say so; `resolution_s` is the real slot length. After the table, summarize in a few lines: where `p` stays high (≥ 0.65), where it is uncertain (0.35–0.65), and where it is probably absent (< 0.35). For more than about 120 slots, show the summary and offer the full table or a file instead.
 
 For a batch, show a table (one row per video) and save the full JSON to a file such as `juvid-result-<date>.json` only if the user wants it. Mention any `partial_failures` (questions that got no answer) and any videos that failed or were skipped.
 
@@ -129,7 +137,7 @@ For a batch, show a table (one row per video) and save the full JSON to a file s
 | `413` | File is over the upload size limit. Suggest trimming or compressing it. |
 | `upload_worker_died` | The background upload stopped without a result (the machine slept or the process was killed). Nothing was charged. Run `upload` again. |
 | `download_failed` | The URL could not be fetched or is not a video file (a web page, for example). Nothing was uploaded or charged. Ask for a direct link to the video file or the file itself. |
-| `400 systemone_invalid_request` | The model rejected the questions; `detail` says why. Fix the questions and ask before re-running. |
+| `400 systemone_invalid_request` | The model rejected the questions; `detail` says why. Fix the questions and ask before re-running. If `detail` is about `output`, the model does not support `slots`: offer the default segments instead. |
 | `404` | The URL, upload or video id is not reachable or not in the user's organization. |
 | Job `failed` | Report `error`. It was not charged. |
 | `429 systemone_overloaded` | Juvid is at capacity. The script already waited `Retry-After` and retried. Tell the user Juvid is busy, nothing was charged, and to try again in a few minutes. |
