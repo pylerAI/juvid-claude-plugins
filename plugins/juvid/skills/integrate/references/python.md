@@ -74,6 +74,7 @@ class JuvidClient:
 
     def upload(self, path: str) -> str:
         # httpx sends Content-Length for file uploads; the API rejects chunked bodies.
+        # Videos over 1080p raise JuvidError(422, "ask_upload_resolution_too_high", ...).
         with open(path, "rb") as f:
             return self._call("POST", "/systemone/uploads", retries=0,
                               files={"file": (os.path.basename(path), f)})["upload_id"]

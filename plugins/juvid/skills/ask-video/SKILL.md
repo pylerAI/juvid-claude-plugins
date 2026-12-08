@@ -89,7 +89,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/juvid.py" wait <batch> --for 30
 
 A small local file can go through plain `upload` (it waits until done).
 
-The output has `ref` (`upload:<upload_id>`) for each video; several videos come back under `uploads`. Keep the refs: the next step uses them. A video whose upload failed has `error` and is not asked about. Uploading stops at `systemone_upload_limit_reached` and lists the rest under `skipped`.
+The output has `ref` (`upload:<upload_id>`) for each video; several videos come back under `uploads`. Keep the refs: the next step uses them. A video whose upload failed has `error` and is not asked about. Juvid accepts only videos up to 1080p; a larger one fails with `ask_upload_resolution_too_high` (see Errors). Uploading stops at `systemone_upload_limit_reached` and lists the rest under `skipped`.
 
 Then ask for the quota yes (see Rules), naming the videos that uploaded. If the user says no, the uploads stay; offer to delete them with `uploads delete <upload_id>`.
 
@@ -135,10 +135,11 @@ For a batch, show a table (one row per video) and save the full JSON to a file s
 | `422 quota_exceeded_videos` | Quota used up. Do not retry. Point to https://juvid.ai/pricing. |
 | `422 systemone_upload_limit_reached` | The organization's upload storage is full. Offer to list uploads with `uploads list` and delete ones the user picks, then upload again. |
 | `413` | File is over the upload size limit. Suggest trimming or compressing it. |
+| `422 ask_upload_resolution_too_high` | The video is larger than 1080p (`detail` gives its size); Juvid accepts only videos up to 1080p (long side ≤ 1920, short side ≤ 1080, either orientation). Nothing was stored or charged. Suggest exporting it at 1080p; only if the user wants, offer to downscale a copy with `ffmpeg -i in.mp4 -vf "scale='if(gte(iw,ih),1920,1080)':'if(gte(iw,ih),1080,1920)':force_original_aspect_ratio=decrease:force_divisible_by=2" -c:a copy out.mp4` and upload `out.mp4`. Never re-encode or overwrite their file without asking. |
 | `upload_worker_died` | The background upload stopped without a result (the machine slept or the process was killed). Nothing was charged. Run `upload` again. |
 | `download_failed` | The URL could not be fetched or is not a video file (a web page, for example). Nothing was uploaded or charged. Ask for a direct link to the video file or the file itself. |
 | `400 systemone_invalid_request` | The model rejected the questions; `detail` says why. Fix the questions and ask before re-running. If `detail` is about `output`, the model does not support `slots`: offer the default segments instead. |
 | `404` | The URL, upload or video id is not reachable or not in the user's organization. |
-| Job `failed` | Report `error`. It was not charged. |
+| Job `failed` | Report `error`. It was not charged. `video resolution {w}x{h} exceeds 1080p` means the video is larger than 1080p: handle it like `422 ask_upload_resolution_too_high`. |
 | `429 systemone_overloaded` | Juvid is at capacity. The script already waited `Retry-After` and retried. Tell the user Juvid is busy, nothing was charged, and to try again in a few minutes. |
 | `503 systemone_unavailable` | Temporary outage. The script already retried with backoff. Tell the user nothing was charged and to try again later. |

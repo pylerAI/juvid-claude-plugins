@@ -27,7 +27,7 @@ Ask the user only what the repository cannot answer: which questions to ask abou
 | Short script / CLI | Create + poll inline. |
 | Text only | `POST /v1/systemone` (synchronous). |
 
-Videos the service already stores at a public URL → `video.url`. Files only on the user's side → `POST /v1/systemone/uploads` first, then `video.upload_id`; delete the upload after the job ends (stored uploads count against an organization limit).
+Videos the service already stores at a public URL → `video.url`. Files only on the user's side → `POST /v1/systemone/uploads` first, then `video.upload_id`; delete the upload after the job ends (stored uploads count against an organization limit). Videos must be at most 1080p (displayed long side ≤ 1920, short side ≤ 1080); Juvid does not re-encode, so downscale larger videos before sending them.
 
 ## 3. Rules for the code
 
@@ -39,6 +39,7 @@ Videos the service already stores at a public URL → `video.url`. Files only on
   - Network error after sending a create request → do not blindly resend (a job may exist); surface it or reconcile with `GET /v1/systemone/jobs`.
   - `422 quota_exceeded_videos` → stop and alert; never retry in a loop.
   - `400 systemone_invalid_request` → a bug in the questions; log `detail`, do not retry.
+  - `422 ask_upload_resolution_too_high` on upload, or a job `failed` with `video resolution {w}x{h} exceeds 1080p` → the video is larger than 1080p; do not retry the same file. Surface it, or downscale to 1080p first if the project already transcodes.
   - Job `failed` → record `error`; it was not charged.
 - **Idempotency:** store `job_id` with your own record as soon as the job is accepted so a crash does not create a second job.
 - **Questions as config:** keep question sets in one module or config file, not scattered through call sites.
