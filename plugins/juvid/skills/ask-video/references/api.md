@@ -77,6 +77,8 @@ Body: the shared body plus
 - `upload_id` — from `POST /v1/systemone/uploads`
 - `video_id` — a video in your library
 
+Videos must be at most 1080p: the displayed size (after rotation) has a long side ≤ 1920 and a short side ≤ 1080, so portrait 1080×1920 is fine. Videos up to 1080p are analyzed as they are; the server does not re-encode them. A job whose video is larger (for example a 4K `video.url`) ends `failed` with `error` `video resolution {w}x{h} exceeds 1080p` (not charged).
+
 Returns `202 {"job_id": "...", "status": "queued"}`. With `callback_url`, the finished job is POSTed there. Treat the callback as a hint: fetch `GET /jobs/{job_id}` before trusting its content, and keep polling as a fallback in case the callback never arrives.
 
 `429 systemone_overloaded` (at capacity) and `503 systemone_unavailable` (temporary outage) mean no job was created and nothing was charged: wait `Retry-After` seconds and send the same request again.
@@ -101,7 +103,7 @@ Returns `202 {"job_id": "...", "status": "queued"}`. With `callback_url`, the fi
 
 ## Uploads
 
-`POST /v1/systemone/uploads` — `multipart/form-data` with `file` (required; `.mp4`, `.m4v`, `.mov`, `.webm`, `.mkv`) and optional `folder_id`. `Content-Length` is required (no chunked transfer). The codec is read from the video stream, not the extension: H.264 (8-bit 4:2:0) up to 1080p in MP4/MOV is used as is and is fastest; HEVC, VP9, AV1 and other codecs are converted to H.264 when the job runs, which adds time (MPEG-2, MPEG-4 Part 2, VP8, 4:2:2, 4:4:4 and 12-bit the most). The first audio stream is used; a file without audio is judged on the picture only. Returns `201`:
+`POST /v1/systemone/uploads` — `multipart/form-data` with `file` (required; `.mp4`, `.m4v`, `.mov`, `.webm`, `.mkv`) and optional `folder_id`. `Content-Length` is required (no chunked transfer). The video must be at most 1080p (see `video` above). The codec is read from the video stream, not the extension, and the video is decoded as sent: H.264 (8-bit 4:2:0) is fastest; HEVC, VP9 and AV1 (8- or 10-bit 4:2:0) take about 1.4× as long; MPEG-2 and MPEG-4 Part 2 are a little slower, and VP8 is much slower (about 3.5×); other codecs and 4:2:2, 4:4:4 or 12-bit video are read on a best-effort basis and a long one can take minutes. The first audio stream is used; a file without audio is judged on the picture only. Returns `201`:
 
 ```json
 {"upload_id": "...", "folder_id": null, "filename": "clip.mp4", "size_bytes": 1234, "content_type": "video/mp4", "created_at": "...", "playback_url": "..."}
@@ -111,6 +113,7 @@ Returns `202 {"job_id": "...", "status": "queued"}`. With `callback_url`, the fi
 |---|---|
 | `411 systemone_upload_length_required` | Missing `Content-Length`. |
 | `413 systemone_upload_too_large` | File is over the upload size limit. |
+| `422 ask_upload_resolution_too_high` | The video is larger than 1080p (`detail`: `video is 3840x2160; uploads are limited to 1080p (1920x1080, either orientation)`). Not stored, not charged. If the server cannot read the size at upload, it accepts the file and the job checks again. |
 | `422 systemone_upload_limit_reached` | The organization's upload storage is full. Delete some uploads first. |
 
 - `GET /v1/systemone/uploads?limit=&cursor=&folder_id=` — list

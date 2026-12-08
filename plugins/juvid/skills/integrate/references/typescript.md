@@ -87,4 +87,4 @@ export async function waitJob(jobId: string, timeoutMs = 900_000): Promise<Job> 
 }
 ```
 
-Uploads: send `multipart/form-data` with a known length (for example `FormData` with a `Blob` from `fs.openAsBlob(path)` on Node 20+). The API rejects chunked bodies (`411`).
+Uploads: send `multipart/form-data` with a known length (for example `FormData` with a `Blob` from `fs.openAsBlob(path)` on Node 20+). The API rejects chunked bodies (`411`) and videos over 1080p (`422 ask_upload_resolution_too_high`).
