@@ -101,7 +101,7 @@ Returns `202 {"job_id": "...", "status": "queued"}`. With `callback_url`, the fi
 
 ## Uploads
 
-`POST /v1/systemone/uploads` — `multipart/form-data` with `file` (required; `.mp4`, `.m4v`, `.mov`, `.webm`, `.mkv`) and optional `folder_id`. `Content-Length` is required (no chunked transfer). Returns `201`:
+`POST /v1/systemone/uploads` — `multipart/form-data` with `file` (required; `.mp4`, `.m4v`, `.mov`, `.webm`, `.mkv`) and optional `folder_id`. `Content-Length` is required (no chunked transfer). The codec is read from the video stream, not the extension: H.264 (8-bit 4:2:0) up to 1080p in MP4/MOV is used as is and is fastest; HEVC, VP9, AV1 and other codecs are converted to H.264 when the job runs, which adds time (MPEG-2, MPEG-4 Part 2, VP8, 4:2:2, 4:4:4 and 12-bit the most). The first audio stream is used; a file without audio is judged on the picture only. Returns `201`:
 
 ```json
 {"upload_id": "...", "folder_id": null, "filename": "clip.mp4", "size_bytes": 1234, "content_type": "video/mp4", "created_at": "...", "playback_url": "..."}
