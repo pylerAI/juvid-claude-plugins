@@ -103,7 +103,7 @@ Returns `202 {"job_id": "...", "status": "queued"}`. With `callback_url`, the fi
 
 ## Uploads
 
-`POST /v1/systemone/uploads` — `multipart/form-data` with `file` (required; `.mp4`, `.m4v`, `.mov`, `.webm`, `.mkv`) and optional `folder_id`. `Content-Length` is required (no chunked transfer). The video must be at most 1080p (see `video` above). Returns `201`:
+`POST /v1/systemone/uploads` — `multipart/form-data` with `file` (required; `.mp4`, `.m4v`, `.mov`, `.webm`, `.mkv`) and optional `folder_id`. `Content-Length` is required (no chunked transfer). The video must be at most 1080p (see `video` above). The codec is read from the video stream, not the extension, and the video is decoded as sent: H.264 (8-bit 4:2:0) is fastest; HEVC, VP9 and AV1 (8- or 10-bit 4:2:0) take about 1.4× as long; MPEG-2 and MPEG-4 Part 2 are a little slower, and VP8 is much slower (about 3.5×); other codecs and 4:2:2, 4:4:4 or 12-bit video are read on a best-effort basis and a long one can take minutes. The first audio stream is used; a file without audio is judged on the picture only. Returns `201`:
 
 ```json
 {"upload_id": "...", "folder_id": null, "filename": "clip.mp4", "size_bytes": 1234, "content_type": "video/mp4", "created_at": "...", "playback_url": "..."}

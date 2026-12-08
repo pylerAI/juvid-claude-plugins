@@ -75,6 +75,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/juvid.py" upload <file or URL> [<file or UR
 
 - Local file → pass the path.
 - Public http(s) **file** URL → pass it as is; the script downloads it, then uploads it. A web page that only embeds a video (a YouTube watch page, for example) fails with `download_failed`; say so and ask for a file or a direct link.
+- Formats: the file must be `.mp4`, `.m4v`, `.mov`, `.webm` or `.mkv`. Juvid reads the codec from the video stream and decodes it as sent: H.264 (8-bit 4:2:0) is fastest; HEVC, VP9 and AV1 take a little longer; MPEG-2 and MPEG-4 Part 2 are slower, VP8 much slower, and unusual formats (4:2:2, 4:4:4, 12-bit) can take minutes for a long video. For an `.avi`, `.ts` or other file the script rejects, or a slow codec, offer to convert it to 1080p-or-smaller H.264 MP4 first (`ffmpeg -i in.avi -c:v libx264 -pix_fmt yuv420p -c:a aac out.mp4`) and run that only on the user's yes.
 
 The user sees nothing while a command runs. For a URL, several videos, or a local file larger than about 50 MB, upload in the background and show how far it got:
 
