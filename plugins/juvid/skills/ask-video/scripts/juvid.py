@@ -9,8 +9,8 @@ Environment:
   JUVID_API_BASE  optional. Defaults to https://juvid.ai/api
 
 Commands:
-  upload    upload local files or video URLs and print their upload ids (free, no quota)
-  ask       ask questions about uploaded videos (upload:<id> or video:<id>; one video of quota each)
+  upload    upload local files or video URLs and print their upload ids (free)
+  ask       ask questions about uploaded videos (upload:<id> or video:<id>; charged to credits)
   wait      wait on a batch started with `ask --no-wait`, a bounded time per call
   text      ask questions about text, synchronously (no video)
   job       get | list | wait
@@ -37,13 +37,13 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-VERSION = "0.1.11"
+VERSION = "0.1.13"
 DEFAULT_BASE = "https://juvid.ai/api"
 KEY_URL = "https://juvid.ai/console/api-keys"
 USER_AGENT = f"juvid-claude-plugin/{VERSION}"
 
 QUESTION_TYPES = {"noul", "choice", "score", "time"}
-MAX_QUESTIONS = 64
+MAX_QUESTIONS = 16
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".webm", ".mkv"}
 VIDEO_TYPES = {
     "video/mp4": ".mp4",
@@ -54,6 +54,10 @@ VIDEO_TYPES = {
 }
 DEFAULT_STATE = "A video submitted for review."
 RETRY_STATUSES = {429, 502, 503, 504}
+# Error codes after which every later request in a batch would fail the same way.
+# Each pair is the current name and the one an older gateway still returns.
+OUT_OF_CREDIT = {"insufficient_credits", "quota_exceeded_videos"}
+UPLOAD_FULL = {"ask_upload_limit_reached", "systemone_upload_limit_reached"}
 TERMINAL = {"succeeded", "failed"}
 CHUNK = 1024 * 1024
 # Overridable so a background upload worker shares the caller's batch directory.
@@ -105,6 +109,24 @@ class Client:
         self.retries = retries
         self.sleep = sleep
         self.timeout = timeout
+        # The API lives under /v1/ask; /v1/systemone is its older name. A gateway that does not
+        # serve /v1/ask yet answers 403 with no error code there; then we use the old name.
+        # None: not known yet.
+        self.legacy: bool | None = None
+
+    def _route(self, path: str) -> str:
+        if self.legacy and path.startswith("/ask"):
+            return "/systemone" + path[len("/ask") :]
+        return path
+
+    @staticmethod
+    def _wrong_route(e: ApiError) -> bool:
+        return e.status == 403 and not e.code
+
+    def _resolve(self) -> None:
+        """Find out which name the gateway serves, with one free GET, before a large upload."""
+        if self.legacy is None:
+            self.request("GET", "/ask/jobs", query={"limit": 1})
 
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         headers = {
@@ -123,6 +145,25 @@ class Client:
         self.sleep(delay)
 
     def request(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        query: dict[str, Any] | None = None,
+    ) -> Any:
+        try:
+            out = self._request(method, self._route(path), body, query)
+        except ApiError as e:
+            if self.legacy is None and path.startswith("/ask") and self._wrong_route(e):
+                log("this Juvid gateway does not serve /v1/ask yet; using /v1/systemone")
+                self.legacy = True
+                return self._request(method, self._route(path), body, query)
+            raise
+        if path.startswith("/ask") and self.legacy is None:
+            self.legacy = False
+        return out
+
+    def _request(
         self,
         method: str,
         path: str,
@@ -163,6 +204,7 @@ class Client:
         progress: Callable[[int, int], None] | None = None,
     ) -> dict[str, Any]:
         """Multipart upload streamed from disk. The API requires Content-Length."""
+        self._resolve()
         boundary = uuid.uuid4().hex
         name = path.name.replace('"', "%22").replace("\r", "").replace("\n", "")
         ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
@@ -180,7 +222,7 @@ class Client:
         size = path.stat().st_size
         length = len(head) + size + len(tail)
 
-        url = urllib.parse.urlsplit(f"{self.base}/v1/systemone/uploads")
+        url = urllib.parse.urlsplit(f"{self.base}/v1{self._route('/ask/uploads')}")
         conn_cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
         conn = conn_cls(url.hostname, url.port, timeout=300)
         try:
@@ -216,7 +258,7 @@ class Client:
         deadline = time.monotonic() + timeout
         last = None
         while True:
-            job = self.request("GET", f"/systemone/jobs/{urllib.parse.quote(job_id, safe='')}")
+            job = self.request("GET", f"/ask/jobs/{urllib.parse.quote(job_id, safe='')}")
             if job["status"] != last:
                 log(f"job {job_id}: {job['status']}")
                 last = job["status"]
@@ -281,7 +323,7 @@ def job_video(spec: str) -> dict[str, str]:
     """Turn an `ask --video` value into the job's `video` object. Only stored videos are accepted.
 
     Analysis is a separate step from upload: a file or URL must go through `upload` first,
-    so a failed download or upload never reaches the step that uses quota.
+    so a failed download or upload never reaches the step that is charged.
     """
     for prefix, key in (("upload:", "upload_id"), ("video:", "video_id")):
         if spec.startswith(prefix) and spec[len(prefix) :]:
@@ -407,12 +449,12 @@ def upload_videos(
     folder_id: str | None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> Any:
-    """Upload local files and video URLs, one upload per source. Uploading uses no quota.
+    """Upload local files and video URLs, one upload per source. Uploading is free.
 
     URLs are downloaded without the API key and uploaded like local files, so an unreachable
     link or a web page fails here with `download_failed`. Uploads are kept until someone deletes
     them (`uploads delete`); they count against the organization's upload storage limit.
-    Stops at `systemone_upload_limit_reached`: every later upload would fail the same way.
+    Stops when the organization's upload storage is full: every later upload would fail the same way.
     """
     specs = [(s, *upload_source(s)) for s in sources]  # validate every input before uploading
     entries: list[dict[str, Any]] = []
@@ -435,7 +477,7 @@ def upload_videos(
             log(f"uploaded {raw} as upload:{up['upload_id']}")
         except ApiError as e:
             entry["error"] = e.as_dict()["error"]
-            if e.code == "systemone_upload_limit_reached":
+            if e.code in UPLOAD_FULL:
                 break
     if len(sources) == 1:
         return entries[0]
@@ -454,8 +496,8 @@ def submit(
     model: str | None,
     callback_url: str | None,
 ) -> list[dict[str, Any]]:
-    """Queue one job per uploaded video. Stops at the first quota error."""
-    specs = [(v, job_video(v)) for v in videos]  # validate every input before spending quota
+    """Queue one job per uploaded video. Stops when the credit balance runs out."""
+    specs = [(v, job_video(v)) for v in videos]  # validate every input before anything is charged
     entries: list[dict[str, Any]] = []
     for raw, video in specs:
         entry: dict[str, Any] = {"video": raw}
@@ -466,12 +508,12 @@ def submit(
         if callback_url:
             body["callback_url"] = callback_url
         try:
-            accepted = client.request("POST", "/systemone/jobs", body)
+            accepted = client.request("POST", "/ask/jobs", body)
             entry["job_id"] = accepted["job_id"]
             log(f"queued job {accepted['job_id']} for {raw}")
         except ApiError as e:
             entry["error"] = e.as_dict()["error"]
-            if e.code == "quota_exceeded_videos":
+            if e.code in OUT_OF_CREDIT:
                 break  # every later video would fail the same way
     return entries
 
@@ -614,7 +656,7 @@ def wait_batch(client: Client, batch_id: str, wait_for: float) -> Any:
     interval = 2.0
     while True:
         for entry in _pending(batch["entries"]):
-            job = client.request("GET", f"/systemone/jobs/{urllib.parse.quote(entry['job_id'], safe='')}")
+            job = client.request("GET", f"/ask/jobs/{urllib.parse.quote(entry['job_id'], safe='')}")
             if job["status"] in TERMINAL:
                 entry["job"] = job
                 log(f"job {entry['job_id']}: {job['status']}")
@@ -679,7 +721,7 @@ def build_parser() -> argparse.ArgumentParser:
     uw = sub.add_parser("_upload-worker")  # internal: the background half of `upload --no-wait`
     uw.add_argument("batch")
 
-    a = sub.add_parser("ask", help="ask questions about uploaded videos (one job, one video of quota each)")
+    a = sub.add_parser("ask", help="ask questions about uploaded videos (one job each, charged to credits by input tokens)")
     a.add_argument("--video", action="append", required=True,
                    help="upload:<upload_id> or video:<video_id>; repeat for several videos")
     a.add_argument("--questions", required=True, help="JSON object or path to a JSON file")
@@ -737,7 +779,7 @@ def run(args: argparse.Namespace, client_factory: Callable[[], Client]) -> Any:
         if args.dry_run:
             bodies = [{"state": args.state, "video": job_video(v), "questions": questions,
                        **({"model": args.model} if args.model else {})} for v in args.video]
-            return {"dry_run": True, "videos_charged": len(bodies), "requests": bodies}
+            return {"dry_run": True, "requests_charged": len(bodies), "requests": bodies}
         return ask(
             client_factory(), args.video, questions,
             state=args.state, model=args.model, callback_url=args.callback_url,
@@ -750,7 +792,7 @@ def run(args: argparse.Namespace, client_factory: Callable[[], Client]) -> Any:
         body: dict[str, Any] = {"state": args.state, "questions": load_questions(args.questions)}
         if args.model:
             body["model"] = args.model
-        return client.request("POST", "/systemone", body)
+        return client.request("POST", "/ask", body)
     if args.cmd == "upload":
         if args.no_wait:
             return start_upload(args.video, folder_id=args.folder_id)
@@ -759,23 +801,23 @@ def run(args: argparse.Namespace, client_factory: Callable[[], Client]) -> Any:
         return upload_worker(client, args.batch)
     if args.cmd == "job":
         if args.action == "get":
-            return client.request("GET", f"/systemone/jobs/{q(args.job_id, safe='')}")
+            return client.request("GET", f"/ask/jobs/{q(args.job_id, safe='')}")
         if args.action == "wait":
             return client.wait(args.job_id, args.timeout)
-        return client.request("GET", "/systemone/jobs", query={"limit": args.limit, "cursor": args.cursor})
+        return client.request("GET", "/ask/jobs", query={"limit": args.limit, "cursor": args.cursor})
     if args.cmd == "uploads":
         if args.action == "delete":
-            client.request("DELETE", f"/systemone/uploads/{q(args.upload_id, safe='')}")
+            client.request("DELETE", f"/ask/uploads/{q(args.upload_id, safe='')}")
             return {"deleted": args.upload_id}
-        return client.request("GET", "/systemone/uploads",
+        return client.request("GET", "/ask/uploads",
                               query={"limit": args.limit, "cursor": args.cursor, "folder_id": args.folder_id})
     if args.cmd == "folders":
         if args.action == "create":
-            return client.request("POST", "/systemone/folders", {"name": args.name})
+            return client.request("POST", "/ask/folders", {"name": args.name})
         if args.action == "delete":
-            client.request("DELETE", f"/systemone/folders/{q(args.folder_id, safe='')}")
+            client.request("DELETE", f"/ask/folders/{q(args.folder_id, safe='')}")
             return {"deleted": args.folder_id}
-        return client.request("GET", "/systemone/folders")
+        return client.request("GET", "/ask/folders")
     raise UsageError(f"unknown command {args.cmd}")
 
 

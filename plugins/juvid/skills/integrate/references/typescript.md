@@ -65,7 +65,7 @@ export async function createJob(
   questions: Record<string, unknown>,
   opts: { state?: string; callbackUrl?: string } = {},
 ): Promise<string> {
-  const { job_id } = await call<{ job_id: string }>("POST", "/systemone/jobs", {
+  const { job_id } = await call<{ job_id: string }>("POST", "/ask/jobs", {
     state: opts.state ?? "A video submitted for review.",
     video,
     questions,
@@ -74,7 +74,7 @@ export async function createJob(
   return job_id;
 }
 
-export const getJob = (jobId: string) => call<Job>("GET", `/systemone/jobs/${encodeURIComponent(jobId)}`);
+export const getJob = (jobId: string) => call<Job>("GET", `/ask/jobs/${encodeURIComponent(jobId)}`);
 
 export async function waitJob(jobId: string, timeoutMs = 900_000): Promise<Job> {
   const deadline = Date.now() + timeoutMs;

@@ -1,6 +1,6 @@
 {
   "name": "juvid",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "description": "Ask questions about videos with the Juvid API from Claude Code: find when something appears, classify, score and check brand safety, or add Juvid calls to your own code. Needs a Juvid API key in JUVID_API_KEY.",
   "author": {
     "name": "Juvid",
