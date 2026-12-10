@@ -27,7 +27,7 @@ Ask the user only what the repository cannot answer: which questions to ask abou
 | Short script / CLI | Create + poll inline. |
 | Text only | `POST /v1/systemone` (synchronous). |
 
-Videos the service already stores at a public URL → `video.url`. Files only on the user's side → `POST /v1/systemone/uploads` first, then `video.upload_id`; delete the upload after the job ends (stored uploads count against an organization limit). Videos must be at most 1080p (displayed long side ≤ 1920, short side ≤ 1080); Juvid does not re-encode, so downscale larger videos before sending them.
+Videos the service already stores at a public URL → `video.url`. Files only on the user's side → `POST /v1/systemone/uploads` first, then `video.upload_id`; delete the upload after the job ends (stored uploads count against an organization limit). Videos must be at most 1080p (displayed long side ≤ 1920, short side ≤ 1080); Juvid does not re-encode, so downscale larger videos before sending them. It also accepts only H.264, HEVC, VP9 or AV1 (8- or 10-bit 4:2:0) and MPEG-4 Part 2 or MPEG-2 (8-bit 4:2:0), in MP4, MOV, MKV or WebM; convert anything else (VP8, 4:2:2/4:4:4/12-bit, AVI, MPEG-TS) to H.264 MP4 first. Handle `422 ask_upload_format_unsupported` on upload and a `failed` job whose `error` names an unsupported codec, pixel format or container — neither is charged.
 
 ## 3. Rules for the code
 

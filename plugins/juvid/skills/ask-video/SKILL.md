@@ -75,7 +75,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/juvid.py" upload <file or URL> [<file or UR
 
 - Local file → pass the path.
 - Public http(s) **file** URL → pass it as is; the script downloads it, then uploads it. A web page that only embeds a video (a YouTube watch page, for example) fails with `download_failed`; say so and ask for a file or a direct link.
-- Formats: the file must be `.mp4`, `.m4v`, `.mov`, `.webm` or `.mkv`. Juvid reads the codec from the video stream and decodes it as sent: H.264 (8-bit 4:2:0) is fastest; HEVC, VP9 and AV1 take a little longer; MPEG-2 and MPEG-4 Part 2 are slower, VP8 much slower, and unusual formats (4:2:2, 4:4:4, 12-bit) can take minutes for a long video. For an `.avi`, `.ts` or other file the script rejects, or a slow codec, offer to convert it to 1080p-or-smaller H.264 MP4 first (`ffmpeg -i in.avi -c:v libx264 -pix_fmt yuv420p -c:a aac out.mp4`) and run that only on the user's yes.
+- Formats: the file must be `.mp4`, `.m4v`, `.mov`, `.webm` or `.mkv`. Juvid reads the codec from the video stream, does not re-encode, and accepts only H.264, HEVC, VP9 or AV1 (8- or 10-bit 4:2:0) and MPEG-4 Part 2 or MPEG-2 (8-bit 4:2:0), in MP4, MOV, MKV or WebM. Anything else (VP8, 4:2:2, 4:4:4 or 12-bit video, other codecs, AVI or MPEG-TS) is rejected: an upload gets `422 ask_upload_format_unsupported`, and a job on a URL or a video already in the library ends `failed` (see Errors). Neither is charged. For an `.avi`, `.ts` or other file the script rejects, or a rejected codec, offer to convert it to 1080p-or-smaller H.264 MP4 first (`ffmpeg -i in.avi -c:v libx264 -pix_fmt yuv420p -c:a aac out.mp4`) and run that only on the user's yes.
 
 The user sees nothing while a command runs. For a URL, several videos, or a local file larger than about 50 MB, upload in the background and show how far it got:
 
@@ -90,7 +90,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/juvid.py" wait <batch> --for 30
 
 A small local file can go through plain `upload` (it waits until done).
 
-The output has `ref` (`upload:<upload_id>`) for each video; several videos come back under `uploads`. Keep the refs: the next step uses them. A video whose upload failed has `error` and is not asked about. Juvid accepts only videos up to 1080p; a larger one fails with `ask_upload_resolution_too_high` (see Errors). Uploading stops at `systemone_upload_limit_reached` and lists the rest under `skipped`.
+The output has `ref` (`upload:<upload_id>`) for each video; several videos come back under `uploads`. Keep the refs: the next step uses them. A video whose upload failed has `error` and is not asked about. Juvid accepts only videos up to 1080p; a larger one fails with `ask_upload_resolution_too_high`, and one in an unsupported format with `ask_upload_format_unsupported` (see Errors). Uploading stops at `systemone_upload_limit_reached` and lists the rest under `skipped`.
 
 Then ask for the quota yes (see Rules), naming the videos that uploaded. If the user says no, the uploads stay; offer to delete them with `uploads delete <upload_id>`.
 
@@ -137,10 +137,11 @@ For a batch, show a table (one row per video) and save the full JSON to a file s
 | `422 systemone_upload_limit_reached` | The organization's upload storage is full. Offer to list uploads with `uploads list` and delete ones the user picks, then upload again. |
 | `413` | File is over the upload size limit. Suggest trimming or compressing it. |
 | `422 ask_upload_resolution_too_high` | The video is larger than 1080p (`detail` gives its size); Juvid accepts only videos up to 1080p (long side ≤ 1920, short side ≤ 1080, either orientation). Nothing was stored or charged. Suggest exporting it at 1080p; only if the user wants, offer to downscale a copy with `ffmpeg -i in.mp4 -vf "scale='if(gte(iw,ih),1920,1080)':'if(gte(iw,ih),1080,1920)':force_original_aspect_ratio=decrease:force_divisible_by=2" -c:a copy out.mp4` and upload `out.mp4`. Never re-encode or overwrite their file without asking. |
+| `422 ask_upload_format_unsupported` | The codec or pixel format is not one Juvid accepts (`detail` says which). Nothing was stored or charged. Only if the user wants, offer to convert a copy to H.264 MP4 with `ffmpeg -i in.avi -c:v libx264 -pix_fmt yuv420p -c:a aac out.mp4` and upload `out.mp4`. Never re-encode or overwrite their file without asking. |
 | `upload_worker_died` | The background upload stopped without a result (the machine slept or the process was killed). Nothing was charged. Run `upload` again. |
 | `download_failed` | The URL could not be fetched or is not a video file (a web page, for example). Nothing was uploaded or charged. Ask for a direct link to the video file or the file itself. |
 | `400 systemone_invalid_request` | The model rejected the questions; `detail` says why. Fix the questions and ask before re-running. If `detail` is about `output`, the model does not support `slots`: offer the default segments instead. |
 | `404` | The URL, upload or video id is not reachable or not in the user's organization. |
-| Job `failed` | Report `error`. It was not charged. `video resolution {w}x{h} exceeds 1080p` means the video is larger than 1080p: handle it like `422 ask_upload_resolution_too_high`. |
+| Job `failed` | Report `error`. It was not charged. `video resolution {w}x{h} exceeds 1080p` means the video is larger than 1080p: handle it like `422 ask_upload_resolution_too_high`. `video codec … is not supported`, `video pixel format … is not supported` or `video container … is not supported` means the format is not accepted: handle it like `422 ask_upload_format_unsupported`. This also applies to videos already in the library (`video_id`). |
 | `429 systemone_overloaded` | Juvid is at capacity. The script already waited `Retry-After` and retried. Tell the user Juvid is busy, nothing was charged, and to try again in a few minutes. |
 | `503 systemone_unavailable` | Temporary outage. The script already retried with backoff. Tell the user nothing was charged and to try again later. |
