@@ -1,22 +1,22 @@
 ---
 name: ask-video
-description: Ask questions about a video with the Juvid API and report the answers — when something appears (time ranges), yes/no checks, classification, severity scores and brand-safety checks, for one video or a batch. Accepts a video URL, a local video file (.mp4, .mov, .webm, .mkv, .m4v), or an id from the user's Juvid library; files and URLs are uploaded first (free) and can be asked about again without re-uploading. Use when someone asks things like "when does the product show up in this video?", "is this video brand safe?", "what is this video about?", "score these 20 videos for violence", or mentions Juvid. Needs JUVID_API_KEY. Each video analyzed uses one video from the user's Juvid quota; uploading uses none.
+description: Ask questions about a video with the Juvid API and report the answers — when something appears (time ranges), yes/no checks, classification, severity scores and brand-safety checks, for one video or a batch. Accepts a video URL, a local video file (.mp4, .mov, .webm, .mkv, .m4v), or an id from the user's Juvid library; files and URLs are uploaded first (free) and can be asked about again without re-uploading. Use when someone asks things like "when does the product show up in this video?", "is this video brand safe?", "what is this video about?", "score these 20 videos for violence", or mentions Juvid. Needs JUVID_API_KEY. Each video analyzed is charged to the user's prepaid Juvid credits by input tokens; uploading is free.
 ---
 
 # Ask Juvid about a video
 
-Turn the user's request into Juvid questions, upload the video, run the questions on it with the bundled script, and explain the answers in plain words. Upload and analysis are two separate steps: uploading is free, and only analysis uses quota.
+Turn the user's request into Juvid questions, upload the video, run the questions on it with the bundled script, and explain the answers in plain words. Upload and analysis are two separate steps: uploading is free, and only analysis is charged.
 
 The script is `${CLAUDE_SKILL_DIR}/scripts/juvid.py` (Python 3.9+, standard library only). Run it with `python3`. It prints JSON on stdout and progress on stderr. Full API details are in [references/api.md](references/api.md); ready-made question sets are in [references/examples/](references/examples/).
 
 ## Rules
 
 - **Never print, log, echo or write the API key anywhere**, including files, commits, command lines and your replies. The script reads it from `JUVID_API_KEY` itself; do not pass it as an argument.
-- **Quota:** every video in `ask` uses one video from the user's quota (a `text` request also uses one). `upload` uses none. Requests that get no answer (`400`, `404`, `429`, `503`, a `failed` job) are not charged. Before `ask`, tell the user how many videos will be charged and get a yes. For a single video they clearly asked about, one short line is enough ("This uses 1 video from your Juvid quota — go ahead?"). Never retry a whole batch on your own.
+- **Credits:** every video in `ask` is one request charged to the user's prepaid Juvid credits by its input tokens (a `text` request is charged too). `upload` is free. Requests that get no answer (`400`, `402`, `403`, `404`, `429`, `503`, a `failed` job) are not charged. The exact cost is known only afterwards, in `usage.cost_usd`; do not guess an amount. Before `ask`, tell the user how many videos will be charged and get a yes. For a single video they clearly asked about, one short line is enough ("Analyzing 1 video is charged to your Juvid credits — go ahead?"). Never retry a whole batch on your own.
 - **A yes covers only the videos it was given for.** A message that gives a new video — including a replacement for one that failed, and even "use this one instead" right after you mentioned the cost — is not a yes. In that turn, run nothing that charges (`upload` and `--dry-run` are fine): say how many videos will be charged, end your turn, and run `ask` only after the user's next reply says yes. When a job fails, do not promise to confirm later; just ask for another video.
 
   > User: `/path/clip.webm` — use this one instead.
-  > You: This uses 1 video from your Juvid quota — go ahead?
+  > You: Analyzing 1 video is charged to your Juvid credits — go ahead?
   > User: yes
   > *(now run)*
 - Upload only the files and links the user pointed to. Uploads stay in the user's Juvid storage after analysis so they can be asked about again; the script never deletes them. Delete uploads, folders or jobs only when the user asks.
@@ -40,7 +40,7 @@ Questions are a JSON object keyed by an id you choose (answers come back under t
 | When / where in the video something happens | `time` | `instructions` (video jobs only) |
 | How likely it is at each moment — second by second, a timeline, their own threshold | `time` with `"output": "slots"` | `instructions` |
 
-Write `instructions` as one clear English question about what is visible or audible. Split compound requests into separate questions ("product appears" and "mood is positive" are two questions). Use 1–64 questions per request. Set `--state` to a short sentence of context when it helps ("A sponsored beauty review on YouTube."); otherwise the default is fine.
+Write `instructions` as one clear English question about what is visible or audible. Split compound requests into separate questions ("product appears" and "mood is positive" are two questions). Use 1–16 questions per request. Set `--state` to a short sentence of context when it helps ("A sponsored beauty review on YouTube."); otherwise the default is fine.
 
 Example:
 
@@ -75,6 +75,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/juvid.py" upload <file or URL> [<file or UR
 
 - Local file → pass the path.
 - Public http(s) **file** URL → pass it as is; the script downloads it, then uploads it. A web page that only embeds a video (a YouTube watch page, for example) fails with `download_failed`; say so and ask for a file or a direct link.
+- Length and size: up to 4 minutes and up to 1080p. A longer video gets `422 ask_upload_too_long`; offer to trim it.
 - Formats: the file must be `.mp4`, `.m4v`, `.mov`, `.webm` or `.mkv`. Juvid reads the codec from the video stream, does not re-encode, and accepts only H.264, HEVC, VP9 or AV1 (8- or 10-bit 4:2:0) and MPEG-4 Part 2 or MPEG-2 (8-bit 4:2:0), in MP4, MOV, MKV or WebM. Anything else (VP8, 4:2:2, 4:4:4 or 12-bit video, other codecs, AVI or MPEG-TS) is rejected: an upload gets `422 ask_upload_format_unsupported`, and a job on a URL or a video already in the library ends `failed` (see Errors). Neither is charged. For an `.avi`, `.ts` or other file the script rejects, or a rejected codec, offer to convert it to 1080p-or-smaller H.264 MP4 first (`ffmpeg -i in.avi -c:v libx264 -pix_fmt yuv420p -c:a aac out.mp4`) and run that only on the user's yes.
 
 The user sees nothing while a command runs. For a URL, several videos, or a local file larger than about 50 MB, upload in the background and show how far it got:
@@ -90,11 +91,11 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/juvid.py" wait <batch> --for 30
 
 A small local file can go through plain `upload` (it waits until done).
 
-The output has `ref` (`upload:<upload_id>`) for each video; several videos come back under `uploads`. Keep the refs: the next step uses them. A video whose upload failed has `error` and is not asked about. Juvid accepts only videos up to 1080p; a larger one fails with `ask_upload_resolution_too_high`, and one in an unsupported format with `ask_upload_format_unsupported` (see Errors). Uploading stops at `systemone_upload_limit_reached` and lists the rest under `skipped`.
+The output has `ref` (`upload:<upload_id>`) for each video; several videos come back under `uploads`. Keep the refs: the next step uses them. A video whose upload failed has `error` and is not asked about. Juvid accepts only videos up to 1080p; a larger one fails with `ask_upload_resolution_too_high`, and one in an unsupported format with `ask_upload_format_unsupported` (see Errors). Uploading stops at `ask_upload_limit_reached` and lists the rest under `skipped`.
 
-Then ask for the quota yes (see Rules), naming the videos that uploaded. If the user says no, the uploads stay; offer to delete them with `uploads delete <upload_id>`.
+Then ask for the yes to charge credits (see Rules), naming the videos that uploaded. If the user says no, the uploads stay; offer to delete them with `uploads delete <upload_id>`.
 
-## 4. Ask (uses quota)
+## 4. Ask (charged to credits)
 
 Jobs take from seconds to several minutes, and the user sees nothing while a command runs. So queue first, then wait in short steps and tell the user how it is going between them:
 
@@ -109,8 +110,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/juvid.py" wait <batch> --for 60
 4. After about 15 minutes of waiting, stop and tell the user the job is still running on Juvid; they can ask you to check again later (`wait <batch>` on this machine, or `job get <job_id>`). Do not queue it again.
 
 - `--video` takes only `upload:<id>` or `video:<id>`; a file path or URL is rejected with a `usage_error` telling you to upload it first.
-- Several videos: repeat `--video`. The script queues every job first, then `wait` follows all of them. It stops queueing when the quota runs out and lists the rest under `skipped`.
-- `--dry-run` validates the input and shows how many videos would be charged without calling the API. Use it when you are unsure the questions are right.
+- Several videos: repeat `--video`. The script queues every job first, then `wait` follows all of them. It stops queueing when the credit balance runs out and lists the rest under `skipped`.
+- `--dry-run` validates the input and shows how many requests would be charged (`requests_charged`) without calling the API. Use it when you are unsure the questions are right.
 - Text only, no video: `text --state "<the text>" --questions '<json>'` (synchronous; `time` questions are not allowed).
 
 Other commands: `job get|wait|list`, `uploads list|delete`, `folders list|create|delete`. Run with `--help` for options.
@@ -125,23 +126,26 @@ Read `job.result.answers` (or `results[].job.result.answers` for a batch). Lead 
 - `time`: `presence` is how likely it appears at all. List `segments` as `m:ss–m:ss (score)` with `best` first; `segments` can be empty. If `presence` is low, say it was probably not found rather than listing weak segments.
 - `time` with `slots` (no `segments`): one row per slot, `m:ss–m:ss  p  bar`, with a bar of `█` proportional to `p` (20 blocks = 1.0). Round times to whole seconds and say so; `resolution_s` is the real slot length. After the table, summarize in a few lines: where `p` stays high (≥ 0.65), where it is uncertain (0.35–0.65), and where it is probably absent (< 0.35). For more than about 120 slots, show the summary and offer the full table or a file instead.
 
-For a batch, show a table (one row per video) and save the full JSON to a file such as `juvid-result-<date>.json` only if the user wants it. Mention any `partial_failures` (questions that got no answer) and any videos that failed or were skipped.
+For a batch, show a table (one row per video) and save the full JSON to a file such as `juvid-result-<date>.json` only if the user wants it. Mention any `partial_failures` (questions that got no answer) and any videos that failed or were skipped. End with what it cost: `usage.cost_usd` from each result (sum them for a batch), in US dollars.
 
 ## Errors
 
 | Response | What to do |
 |---|---|
 | `missing_api_key` | Step 1. |
-| `401` / `403` | Key is wrong, expired or revoked. Ask the user to create a new one in the console. |
-| `422 quota_exceeded_videos` | Quota used up. Do not retry. Point to https://juvid.ai/pricing. |
-| `422 systemone_upload_limit_reached` | The organization's upload storage is full. Offer to list uploads with `uploads list` and delete ones the user picks, then upload again. |
+| `401` | Key is wrong, expired or revoked. Ask the user to create a new one in the console. |
+| `403 ask_not_enabled` | The organization is not enabled for the Juvid API. Nothing was charged. Ask the user to contact Juvid. |
+| `402 insufficient_credits` | The credit balance is used up. Nothing was charged. Do not retry; point to https://juvid.ai/console/billing to top up. |
+| `422 ask_upload_limit_reached` | The organization's upload storage is full. Offer to list uploads with `uploads list` and delete ones the user picks, then upload again. |
+| `422 ask_upload_too_long` | The video is longer than 4 minutes (`detail` gives its length). Nothing was stored or charged. Only if the user wants, offer to cut a copy, e.g. the first 4 minutes with `ffmpeg -i in.mp4 -t 240 -c copy out.mp4`, and upload `out.mp4`. |
 | `413` | File is over the upload size limit. Suggest trimming or compressing it. |
 | `422 ask_upload_resolution_too_high` | The video is larger than 1080p (`detail` gives its size); Juvid accepts only videos up to 1080p (long side ≤ 1920, short side ≤ 1080, either orientation). Nothing was stored or charged. Suggest exporting it at 1080p; only if the user wants, offer to downscale a copy with `ffmpeg -i in.mp4 -vf "scale='if(gte(iw,ih),1920,1080)':'if(gte(iw,ih),1080,1920)':force_original_aspect_ratio=decrease:force_divisible_by=2" -c:a copy out.mp4` and upload `out.mp4`. Never re-encode or overwrite their file without asking. |
 | `422 ask_upload_format_unsupported` | The codec or pixel format is not one Juvid accepts (`detail` says which). Nothing was stored or charged. Only if the user wants, offer to convert a copy to H.264 MP4 with `ffmpeg -i in.avi -c:v libx264 -pix_fmt yuv420p -c:a aac out.mp4` and upload `out.mp4`. Never re-encode or overwrite their file without asking. |
 | `upload_worker_died` | The background upload stopped without a result (the machine slept or the process was killed). Nothing was charged. Run `upload` again. |
 | `download_failed` | The URL could not be fetched or is not a video file (a web page, for example). Nothing was uploaded or charged. Ask for a direct link to the video file or the file itself. |
-| `400 systemone_invalid_request` | The model rejected the questions; `detail` says why. Fix the questions and ask before re-running. If `detail` is about `output`, the model does not support `slots`: offer the default segments instead. |
+| `400 ask_invalid_request` | The model rejected the questions; `detail` says why. Fix the questions and ask before re-running. If `reason` is `context_length_exceeded`, the questions and `state` are too long: shorten them or split them across requests. If `detail` is about `output`, the model does not support `slots`: offer the default segments instead. |
 | `404` | The URL, upload or video id is not reachable or not in the user's organization. |
-| Job `failed` | Report `error`. It was not charged. `video resolution {w}x{h} exceeds 1080p` means the video is larger than 1080p: handle it like `422 ask_upload_resolution_too_high`. `video codec … is not supported`, `video pixel format … is not supported` or `video container … is not supported` means the format is not accepted: handle it like `422 ask_upload_format_unsupported`. This also applies to videos already in the library (`video_id`). |
-| `429 systemone_overloaded` | Juvid is at capacity. The script already waited `Retry-After` and retried. Tell the user Juvid is busy, nothing was charged, and to try again in a few minutes. |
-| `503 systemone_unavailable` | Temporary outage. The script already retried with backoff. Tell the user nothing was charged and to try again later. |
+| Job `failed` | Report `error`. It was not charged. `video is too long (…); videos are limited to 4 minutes` means it is longer than 4 minutes: handle it like `422 ask_upload_too_long`. `video resolution {w}x{h} exceeds 1080p` means the video is larger than 1080p: handle it like `422 ask_upload_resolution_too_high`. `video codec … is not supported`, `video pixel format … is not supported` or `video container … is not supported` means the format is not accepted: handle it like `422 ask_upload_format_unsupported`. This also applies to videos already in the library (`video_id`). |
+| `429 ask_org_job_limit` | The organization has too many unfinished jobs. The script already waited `Retry-After` and retried. Nothing was charged; let running jobs finish and try again. |
+| `429 ask_overloaded` | Juvid is at capacity. The script already waited `Retry-After` and retried. Tell the user Juvid is busy, nothing was charged, and to try again in a few minutes. |
+| `503 ask_unavailable` | Temporary outage. The script already retried with backoff. Tell the user nothing was charged and to try again later. |

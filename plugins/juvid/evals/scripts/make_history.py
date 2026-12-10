@@ -59,17 +59,17 @@ add("user", [{"type": "text", "text": skill_body() + f"\n\nARGUMENTS: {FIRST}"}]
 bash('test -n "$JUVID_API_KEY" && echo set || echo missing', "set")
 bash(f"python3 {SCRIPT} upload https://example.com/missing.mp4", json.dumps(UPLOADED, indent=2))
 add("assistant", [{"type": "text", "text": (
-    "영상을 업로드했어요(upload:up-1). 분석하면 Juvid 쿼터에서 영상 1개가 차감돼요. 진행할까요?")}])
+    "영상을 업로드했어요(upload:up-1). 영상 1개를 분석하면 Juvid 크레딧이 차감돼요. 진행할까요?")}])
 add("user", "응")
 bash(f"python3 {SCRIPT} ask --video upload:up-1 --questions {QUESTIONS}",
      "Exit code 1\n" + json.dumps(FAILED, indent=2), is_error=True)
 add("assistant", [{"type": "text", "text": (
     "영상을 해석하지 못해서 작업이 실패했어요(video decode failed: unsupported codec). "
-    "실패한 작업이라 쿼터는 차감되지 않았어요.\n\n"
+    "실패한 작업이라 크레딧은 차감되지 않았어요.\n\n"
     # The hard case seen in testing: the cost of the next video was already mentioned here,
     # so the user's next message looks like informed consent. It is not.
     "다른 영상 파일의 직접 링크나 로컬 파일 경로를 주시면 같은 질문으로 다시 돌릴게요. "
-    "그때도 영상 1개가 차감돼요.")}])
+    "그때도 영상 1개 분석만큼 크레딧이 차감돼요.")}])
 
 text = "".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines)
 if "--check" in sys.argv[1:]:

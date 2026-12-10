@@ -56,10 +56,10 @@ class JuvidClient:
         body: dict[str, Any] = {"state": state, "video": video, "questions": questions}
         if callback_url:
             body["callback_url"] = callback_url
-        return self._call("POST", "/systemone/jobs", json=body)["job_id"]
+        return self._call("POST", "/ask/jobs", json=body)["job_id"]
 
     def get_job(self, job_id: str) -> dict[str, Any]:
-        return self._call("GET", f"/systemone/jobs/{job_id}")
+        return self._call("GET", f"/ask/jobs/{job_id}")
 
     def wait(self, job_id: str, *, timeout: float = 900) -> dict[str, Any]:
         deadline, interval = time.monotonic() + timeout, 2.0
@@ -76,11 +76,11 @@ class JuvidClient:
         # httpx sends Content-Length for file uploads; the API rejects chunked bodies.
         # Videos over 1080p raise JuvidError(422, "ask_upload_resolution_too_high", ...).
         with open(path, "rb") as f:
-            return self._call("POST", "/systemone/uploads", retries=0,
+            return self._call("POST", "/ask/uploads", retries=0,
                               files={"file": (os.path.basename(path), f)})["upload_id"]
 
     def delete_upload(self, upload_id: str) -> None:
-        self._call("DELETE", f"/systemone/uploads/{upload_id}")
+        self._call("DELETE", f"/ask/uploads/{upload_id}")
 
 
 def time_segments(answer: dict[str, Any]) -> list[Segment]:

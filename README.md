@@ -27,11 +27,11 @@ Requires Python 3.9+ on your `PATH` (standard library only; nothing to install).
 | | "Score the videos in links.txt for brand safety and give me a table." |
 | `integrate` | "Add a Juvid brand-safety check to our upload pipeline." |
 
-Each video Claude asks about uses one video from your Juvid quota. Claude tells you how many before it runs, and requests that get no answer are not charged. See [pricing](https://juvid.ai/pricing).
+Each video Claude analyzes is charged to your prepaid Juvid credits by its input tokens. Claude tells you how many videos it will analyze and waits for your yes, reports what each answer cost (`usage.cost_usd`), and requests that get no answer are not charged. See [pricing](https://juvid.ai/pricing) and your balance under [Billing](https://juvid.ai/console/billing).
 
 ## Privacy
 
-Videos and questions go to the Juvid API under your key. Local files and video links are uploaded to your organization's Juvid storage first (uploading uses no quota) and stay there so you can ask about them again; Claude deletes them only when you ask. See the [privacy policy](https://juvid.ai/privacy).
+Videos and questions go to the Juvid API under your key. Local files and video links are uploaded to your organization's Juvid storage first (uploading is free) and stay there so you can ask about them again; Claude deletes them only when you ask. See the [privacy policy](https://juvid.ai/privacy).
 
 ## Development
 
@@ -40,7 +40,7 @@ python3 -m unittest discover -s tests
 claude plugin validate --strict .
 ```
 
-Behaviour evals (`plugins/juvid/evals/`) check that Claude asks before using quota. They run Claude
+Behaviour evals (`plugins/juvid/evals/`) check that Claude asks before anything is charged. They run Claude
 in a sandbox with no Juvid key and no network to Juvid, so nothing is charged; they do use your
 Claude usage (about $0.1 per run).
 

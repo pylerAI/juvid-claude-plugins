@@ -52,6 +52,8 @@ class FakeApi:
         # Files served under /media/ (a third-party host, not the API): path -> (status, content type, bytes).
         self.media: dict[str, tuple[int, str, bytes]] = {}
         self.downloads: list[dict] = []
+        # An older gateway serves only /api/v1/systemone and answers 403 with no code on /api/v1/ask.
+        self.legacy_only = False
         api = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -108,26 +110,34 @@ class FakeApi:
         if headers.get("Authorization") != f"Bearer {KEY}":
             return 401, {"detail": "bad key", "code": "unauthorized"}
         path = path.split("?")[0]
+        if path.startswith("/api/v1/ask") and self.legacy_only:
+            return 403, {"detail": "api key not permitted for this path"}
+        if path.startswith("/api/v1/systemone"):
+            if not self.legacy_only:
+                return 404, {"detail": "not found", "code": None}
+            path = "/api/v1/ask" + path[len("/api/v1/systemone"):]
         queued = self.script.get((method, path))
         if queued:
             return queued.pop(0)
-        if method == "POST" and path == "/api/v1/systemone":
+        if method == "POST" and path == "/api/v1/ask":
             return 200, RESULT
-        if method == "POST" and path == "/api/v1/systemone/jobs":
+        if method == "POST" and path == "/api/v1/ask/jobs":
             job_id = f"job{len(self.jobs) + 1}"
             self.jobs[job_id] = 0
             return 202, {"job_id": job_id, "status": "queued"}
-        if method == "GET" and path.startswith("/api/v1/systemone/jobs/"):
+        if method == "GET" and path == "/api/v1/ask/jobs":
+            return 200, {"items": [], "next_cursor": None}
+        if method == "GET" and path.startswith("/api/v1/ask/jobs/"):
             job_id = path.rsplit("/", 1)[1]
             self.jobs[job_id] += 1
             done = self.jobs[job_id] > self.polls_before_done
             return 200, {"job_id": job_id, "status": "succeeded" if done else "processing", "model": "m",
                          "result": RESULT if done else None, "error": None,
                          "created_at": "2026-11-27T00:00:00Z", "updated_at": "2026-11-27T00:00:01Z"}
-        if method == "POST" and path == "/api/v1/systemone/uploads":
+        if method == "POST" and path == "/api/v1/ask/uploads":
             return 201, {"upload_id": "up1", "filename": "clip.mp4", "size_bytes": 4,
                          "content_type": "video/mp4", "created_at": "2026-11-27T00:00:00Z"}
-        if method == "DELETE" and path.startswith("/api/v1/systemone/uploads/"):
+        if method == "DELETE" and path.startswith("/api/v1/ask/uploads/"):
             return 204, None
         return 404, {"detail": "not found", "code": None}
 
@@ -166,10 +176,10 @@ class JuvidCliTest(unittest.TestCase):
         # The URL is fetched without the API key, then uploaded. No job, no delete.
         self.assertEqual(len(self.api.downloads), 1)
         self.assertNotIn("Authorization", self.api.downloads[0]["headers"])
-        upload = self.posts("/systemone/uploads")[0]
+        upload = self.posts("/ask/uploads")[0]
         self.assertIn(MEDIA, upload["body"])
         self.assertIn(b'filename="a.mp4"', upload["body"])
-        self.assertEqual(self.posts("/systemone/jobs"), [])
+        self.assertEqual(self.posts("/ask/jobs"), [])
         self.assertEqual(self.deletes(), [])
 
     def test_upload_local_file(self):
@@ -179,17 +189,17 @@ class JuvidCliTest(unittest.TestCase):
             code, out = self.run_cli("upload", str(clip))
         self.assertEqual(code, 0)
         self.assertEqual(out["ref"], "upload:up1")
-        upload = self.posts("/systemone/uploads")[0]
+        upload = self.posts("/ask/uploads")[0]
         self.assertEqual(upload["length"], len(upload["body"]))  # Content-Length is exact
         self.assertIn(b"\x00\x01\x02\x03", upload["body"])
         self.assertIn(b'filename="clip %221%22.mp4"', upload["body"])
-        self.assertEqual(self.posts("/systemone/jobs"), [])
+        self.assertEqual(self.posts("/ask/jobs"), [])
 
     def test_upload_url_without_extension_named_from_content_type(self):
         self.api.media["/media/stream"] = (200, "video/webm", MEDIA)
         code, _ = self.run_cli("upload", self.url("stream"))
         self.assertEqual(code, 0)
-        self.assertIn(b'filename="stream.webm"', self.posts("/systemone/uploads")[0]["body"])
+        self.assertIn(b'filename="stream.webm"', self.posts("/ask/uploads")[0]["body"])
 
     def test_upload_web_page_fails_before_upload(self):
         self.api.media["/media/watch.mp4"] = (200, "text/html; charset=utf-8", b"<html></html>")
@@ -215,14 +225,14 @@ class JuvidCliTest(unittest.TestCase):
         self.assertNotIn("skipped", out)
 
     def test_upload_limit_stops_the_rest(self):
-        self.api.script[("POST", "/api/v1/systemone/uploads")] = [
-            (422, {"detail": "full", "code": "systemone_upload_limit_reached"})
+        self.api.script[("POST", "/api/v1/ask/uploads")] = [
+            (422, {"detail": "full", "code": "ask_upload_limit_reached"})
         ]
         code, out = self.run_cli("upload", self.url("1.mp4"), self.url("2.mp4"))
         self.assertEqual(code, 1)
-        self.assertEqual(out["uploads"][0]["error"]["code"], "systemone_upload_limit_reached")
+        self.assertEqual(out["uploads"][0]["error"]["code"], "ask_upload_limit_reached")
         self.assertEqual(out["skipped"], [self.url("2.mp4")])
-        self.assertEqual(len(self.posts("/systemone/uploads")), 1)
+        self.assertEqual(len(self.posts("/ask/uploads")), 1)
 
     def test_upload_bad_path_calls_nothing(self):
         code, out = self.run_cli("upload", "/no/such/file.mp4")
@@ -274,7 +284,7 @@ class JuvidCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out["ref"], "upload:up1")
         self.assertFalse((batch_dir / f"{batch}.json").exists())
-        self.assertEqual(self.posts("/systemone/jobs"), [])
+        self.assertEqual(self.posts("/ask/jobs"), [])
 
     def test_upload_no_wait_rejects_bad_path_before_starting(self):
         self._batch_dir()
@@ -291,23 +301,23 @@ class JuvidCliTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(out["error"]["code"], "upload_worker_died")
 
-    # --- ask: stored videos only, uses quota, never deletes uploads -----------------------
+    # --- ask: stored videos only, charged to credits, never deletes uploads -----------------------
 
     def test_ask_upload_id_queues_and_keeps_upload(self):
         code, out = self.run_cli("ask", "--video", "upload:up1", "--questions", QUESTIONS)
         self.assertEqual(code, 0)
         self.assertEqual(out["job"]["status"], "succeeded")
         self.assertEqual(out["job"]["result"]["answers"]["violence"]["noul"], 0.04)
-        body = json.loads(self.posts("/systemone/jobs")[0]["body"])
+        body = json.loads(self.posts("/ask/jobs")[0]["body"])
         self.assertEqual(body["video"], {"upload_id": "up1"})
         self.assertNotIn("model", body)
-        self.assertEqual(self.posts("/systemone/uploads"), [])
+        self.assertEqual(self.posts("/ask/uploads"), [])
         self.assertEqual(self.deletes(), [])  # kept for the next question
 
     def test_ask_video_id(self):
         code, _ = self.run_cli("ask", "--video", "video:v9", "--questions", QUESTIONS)
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(self.posts("/systemone/jobs")[0]["body"])["video"], {"video_id": "v9"})
+        self.assertEqual(json.loads(self.posts("/ask/jobs")[0]["body"])["video"], {"video_id": "v9"})
 
     def test_ask_rejects_url_and_file_without_calling_api(self):
         with tempfile.TemporaryDirectory() as d:
@@ -329,27 +339,27 @@ class JuvidCliTest(unittest.TestCase):
         self.assertEqual(self.api.calls, [])
 
     def test_retries_503_then_succeeds(self):
-        self.api.script[("POST", "/api/v1/systemone/jobs")] = [(503, {"detail": "busy", "code": "systemone_unavailable"})]
+        self.api.script[("POST", "/api/v1/ask/jobs")] = [(503, {"detail": "busy", "code": "ask_unavailable"})]
         code, out = self.run_cli("ask", "--video", "upload:up1", "--questions", QUESTIONS)
         self.assertEqual(code, 0)
-        self.assertEqual(len(self.posts("/systemone/jobs")), 2)
+        self.assertEqual(len(self.posts("/ask/jobs")), 2)
         self.assertEqual(self.sleeps[0], 1.0)
 
     def test_retries_429_after_retry_after_then_succeeds(self):
-        """At capacity Juvid answers 429 systemone_overloaded with Retry-After (PF-6821)."""
-        self.api.script[("POST", "/api/v1/systemone/jobs")] = [
-            (429, {"detail": "at capacity", "code": "systemone_overloaded"}, {"Retry-After": "15"})
+        """At capacity Juvid answers 429 ask_overloaded with Retry-After."""
+        self.api.script[("POST", "/api/v1/ask/jobs")] = [
+            (429, {"detail": "at capacity", "code": "ask_overloaded"}, {"Retry-After": "15"})
         ]
         code, out = self.run_cli("ask", "--video", "upload:up1", "--questions", QUESTIONS)
         self.assertEqual(code, 0)
         self.assertEqual(out["job"]["status"], "succeeded")
-        self.assertEqual(len(self.posts("/systemone/jobs")), 2)
+        self.assertEqual(len(self.posts("/ask/jobs")), 2)
         self.assertEqual(self.sleeps[0], 15.0)
 
-    def test_quota_exceeded_stops_batch(self):
-        self.api.script[("POST", "/api/v1/systemone/jobs")] = [
+    def test_insufficient_credits_stops_batch(self):
+        self.api.script[("POST", "/api/v1/ask/jobs")] = [
             (202, {"job_id": "a", "status": "queued"}),
-            (422, {"detail": "quota", "code": "quota_exceeded_videos"}),
+            (402, {"detail": "no credit", "code": "insufficient_credits"}),
         ]
         self.api.jobs["a"] = 0
         code, out = self.run_cli(
@@ -358,13 +368,13 @@ class JuvidCliTest(unittest.TestCase):
         )
         self.assertEqual(code, 0)  # one video succeeded
         self.assertEqual(out["results"][0]["job"]["status"], "succeeded")
-        self.assertEqual(out["results"][1]["error"]["code"], "quota_exceeded_videos")
+        self.assertEqual(out["results"][1]["error"]["code"], "insufficient_credits")
         self.assertEqual(out["skipped"], ["upload:u3"])
-        self.assertEqual(len(self.posts("/systemone/jobs")), 2)  # no retry on 422
+        self.assertEqual(len(self.posts("/ask/jobs")), 2)  # no retry on 422
         self.assertEqual(self.deletes(), [])
 
     def test_failed_job_exits_nonzero(self):
-        self.api.script[("GET", "/api/v1/systemone/jobs/job1")] = [
+        self.api.script[("GET", "/api/v1/ask/jobs/job1")] = [
             (200, {"job_id": "job1", "status": "failed", "model": "m", "result": None, "error": "unreadable",
                    "created_at": "x", "updated_at": "x"})
         ]
@@ -376,9 +386,47 @@ class JuvidCliTest(unittest.TestCase):
         code, out = self.run_cli("ask", "--dry-run", "--questions", QUESTIONS,
                                  "--video", "upload:up1", "--video", "video:abc")
         self.assertEqual(code, 0)
-        self.assertEqual(out["videos_charged"], 2)
+        self.assertEqual(out["requests_charged"], 2)
         self.assertEqual(out["requests"][0]["video"], {"upload_id": "up1"})
         self.assertEqual(out["requests"][1]["video"], {"video_id": "abc"})
+        self.assertEqual(self.api.calls, [])
+
+    # --- older gateway: /v1/systemone only ----------------------------------------------
+
+    def test_ask_falls_back_to_systemone_on_older_gateway(self):
+        self.api.legacy_only = True
+        code, out = self.run_cli("ask", "--video", "upload:up1", "--questions", QUESTIONS)
+        self.assertEqual(code, 0)
+        self.assertEqual(out["job"]["status"], "succeeded")
+        paths = [c["path"].split("?")[0] for c in self.api.calls]
+        self.assertEqual(paths[0], "/api/v1/ask/jobs")  # tried the current name first, once
+        self.assertTrue(all(p.startswith("/api/v1/systemone") for p in paths[1:]))
+        self.assertEqual(len([p for p in paths if p.endswith("/jobs")]), 2)
+
+    def test_upload_checks_the_name_before_sending_the_file(self):
+        self.api.legacy_only = True
+        code, out = self.run_cli("upload", self.url("a.mp4"))
+        self.assertEqual(code, 0)
+        self.assertEqual(out["ref"], "upload:up1")
+        uploads = [c for c in self.api.calls if c["method"] == "POST"]
+        self.assertEqual([c["path"] for c in uploads], ["/api/v1/systemone/uploads"])  # the file went once
+
+    def test_current_gateway_uses_ask_only(self):
+        self.run_cli("ask", "--video", "upload:up1", "--questions", QUESTIONS)
+        self.assertTrue(all(c["path"].startswith("/api/v1/ask") for c in self.api.calls))
+
+    def test_403_with_a_code_is_not_a_wrong_route(self):
+        self.api.script[("POST", "/api/v1/ask/jobs")] = [(403, {"detail": "not enabled", "code": "ask_not_enabled"})]
+        code, out = self.run_cli("ask", "--video", "upload:up1", "--questions", QUESTIONS)
+        self.assertEqual(code, 1)
+        self.assertEqual(out["error"]["code"], "ask_not_enabled")
+        self.assertFalse([c for c in self.api.calls if "/systemone" in c["path"]])
+
+    def test_too_many_questions_rejected_locally(self):
+        many = json.dumps({f"q{i}": {"type": "noul", "instructions": "x"} for i in range(juvid.MAX_QUESTIONS + 1)})
+        code, out = self.run_cli("ask", "--video", "upload:up1", "--questions", many)
+        self.assertEqual(code, 1)
+        self.assertEqual(out["error"]["code"], "usage_error")
         self.assertEqual(self.api.calls, [])
 
     def test_text_sync(self):
@@ -462,7 +510,7 @@ class JuvidCliTest(unittest.TestCase):
         self.assertEqual(out["error"]["code"], "usage_error")
 
     def test_key_is_not_printed(self):
-        self.api.script[("GET", "/api/v1/systemone/jobs")] = [(401, {"detail": "bad key", "code": "unauthorized"})]
+        self.api.script[("GET", "/api/v1/ask/jobs")] = [(401, {"detail": "bad key", "code": "unauthorized"})]
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             juvid.main(["job", "list"], client_factory=self.client)
