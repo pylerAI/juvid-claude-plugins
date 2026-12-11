@@ -6,5 +6,5 @@ juvid-result-*.json
 
 # plugin eval output; the eval runner also drops session transcripts (<uuid>.jsonl, with
 # account ids, emails and local paths) next to replay cases
-plugins/*/evals/results/
-plugins/*/evals/*/[0-9a-f]*-[0-9a-f]*-[0-9a-f]*-[0-9a-f]*-[0-9a-f]*.jsonl
+evals/*/results/
+evals/*/*/[0-9a-f]*-[0-9a-f]*-[0-9a-f]*-[0-9a-f]*-[0-9a-f]*.jsonl
