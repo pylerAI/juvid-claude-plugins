@@ -40,13 +40,13 @@ python3 -m unittest discover -s tests
 claude plugin validate --strict .
 ```
 
-Behaviour evals (`plugins/juvid/evals/`) check that Claude asks before anything is charged. They run Claude
+Behaviour evals (`evals/juvid/`) check that Claude asks before anything is charged. They live outside the plugin folder so they are not shipped with it; `scripts/run-evals.sh` copies the plugin and the evals into a temporary folder and runs them there. They run Claude
 in a sandbox with no Juvid key and no network to Juvid, so nothing is charged; they do use your
 Claude usage (about $0.1 per run).
 
 ```bash
-python3 plugins/juvid/evals/scripts/make_history.py   # after editing ask-video/SKILL.md
-claude plugin eval plugins/juvid --allow-tools Bash --no-publish
+python3 evals/juvid/scripts/make_history.py   # after editing ask-video/SKILL.md
+scripts/run-evals.sh --allow-tools Bash --no-publish
 ```
 
 ## License

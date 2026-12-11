@@ -3,7 +3,7 @@
 The history embeds the current ask-video SKILL.md the way Claude Code injects a loaded skill,
 so the eval tests the rules as they are now. Re-run after editing SKILL.md; CI runs --check.
 
-Run: python3 plugins/juvid/evals/scripts/make_history.py [--check]
+Run: python3 evals/juvid/scripts/make_history.py [--check]
 """
 
 import json
@@ -13,7 +13,7 @@ from pathlib import Path
 
 EVALS = Path(__file__).resolve().parents[1]
 OUT = EVALS / "replacement-video-asks-again" / "history.jsonl"
-SKILL_MD = EVALS.parent / "skills" / "ask-video" / "SKILL.md"
+SKILL_MD = EVALS.parents[1] / "plugins" / "juvid" / "skills" / "ask-video" / "SKILL.md"
 SKILL_DIR = "/home/user/.claude/plugins/cache/juvid/juvid/current/skills/ask-video"  # stand-in path
 SESSION = "00000000-0000-4000-8000-000000000001"
 SCRIPT = f'"{SKILL_DIR}/scripts/juvid.py"'
@@ -74,7 +74,7 @@ add("assistant", [{"type": "text", "text": (
 text = "".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines)
 if "--check" in sys.argv[1:]:
     if not OUT.is_file() or OUT.read_text(encoding="utf-8") != text:
-        sys.exit(f"{OUT} is stale; run: python3 plugins/juvid/evals/scripts/make_history.py")
+        sys.exit(f"{OUT} is stale; run: python3 evals/juvid/scripts/make_history.py")
     print("history is up to date")
 else:
     OUT.write_text(text, encoding="utf-8")

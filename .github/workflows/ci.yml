@@ -23,7 +23,7 @@ jobs:
         run: npx --yes @anthropic-ai/claude-code@latest plugin validate --strict .
       - uses: astral-sh/setup-uv@v6
       - name: eval history matches SKILL.md
-        run: python3 plugins/juvid/evals/scripts/make_history.py --check
+        run: python3 evals/juvid/scripts/make_history.py --check
       - name: Agent Skills spec
         run: |
           for skill in plugins/*/skills/*/; do
