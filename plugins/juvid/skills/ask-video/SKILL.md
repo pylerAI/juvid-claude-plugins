@@ -1,6 +1,6 @@
 ---
 name: ask-video
-description: Ask questions about a video with the Juvid API and report the answers — when something appears (time ranges), yes/no checks, classification, severity scores and brand-safety checks, for one video or a batch. Accepts a video URL, a local video file (.mp4, .mov, .webm, .mkv, .m4v), or an id from the user's Juvid library; files and URLs are uploaded first (free) and can be asked about again without re-uploading. Use when someone asks things like "when does the product show up in this video?", "is this video brand safe?", "what is this video about?", "score these 20 videos for violence", or mentions Juvid. Needs JUVID_API_KEY. Each video analyzed is charged to the user's prepaid Juvid credits by input tokens; uploading is free.
+description: Ask questions about a video with the Juvid API and report the answers — when something appears (time ranges), yes/no checks, classification, severity scores and brand-safety checks, for one video or a batch. Accepts a video URL, a local video file (.mp4, .mov, .webm, .mkv, .m4v), or an id from the user's Juvid library; files and URLs are uploaded first (free) and can be asked about again without re-uploading. Also analyzes a live HLS stream (.m3u8) second by second. Use when someone asks things like "when does the product show up in this video?", "is this video brand safe?", "what is this video about?", "score these 20 videos for violence", "watch this live stream and tell me when a logo shows up", or mentions Juvid. Needs JUVID_API_KEY. Each video analyzed is charged to the user's prepaid Juvid credits by input tokens; uploading is free.
 ---
 
 # Ask Juvid about a video
@@ -115,6 +115,21 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/juvid.py" wait <batch> --for 60
 - Text only, no video: `text --state "<the text>" --questions '<json>'` (synchronous; `time` questions are not allowed).
 
 Other commands: `job get|wait|list`, `uploads list|delete`, `folders list|create|delete`. Run with `--help` for options.
+
+## Live streams
+
+For a live broadcast the user gives as an HLS playlist link (`.m3u8`), `live` answers the questions every second while the stream plays. Nothing is uploaded first; the script reads the stream's segments itself and sends them over one connection:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/juvid.py" live '<.m3u8 URL>' --questions '<json or file>' --duration 60 [--state "<context>"] [--max-height 480]
+```
+
+- Questions are the same as above; `time` questions answer per tick, not with segments over the whole video.
+- Stdout gets one JSON line per server message as it arrives — `status` (`warming` while the model starts, which can take a few minutes the first time; then `ready`), `answers` (one per second: `index` is the segment, `tick` the second within it, `answers` the same shape as a video job), `clip_failed`, `error`, `closed` — and a summary at the end (`clips_sent`, `answers`, `stopped_by`).
+- It runs until `--duration` seconds pass, the stream ends, the credit balance runs out, or Ctrl-C. Always pass `--duration` when you run it, and tell the user it keeps running for that long. Report a few lines from the answers (when something was seen, how the probabilities moved), not every line.
+- Live analysis needs a credit balance above zero; it stops with `error insufficient_credits` when the balance runs out. One live session per account at a time: a second one fails with `409 session_limit` until the first ends (the console's Live tab counts too).
+- Only unencrypted HLS with segments up to 12 s works (`source_encrypted`, `segment_too_long` otherwise). A web page that plays the stream is not a playlist link; ask for the `.m3u8` address. Never print the full link back: stream links often carry an access token.
+- `404 live_disabled` means live analysis is not available on this Juvid server yet.
 
 ## 5. Report
 
