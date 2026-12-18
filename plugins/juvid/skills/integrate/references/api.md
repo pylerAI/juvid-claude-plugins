@@ -2,9 +2,9 @@
 
 Base URL: `https://juvid.ai/api` — every path below starts with `/v1`.
 
-`/v1/ask` was called `/v1/systemone` before, and that name still works. A gateway that does not serve `/v1/ask` yet answers `403` with no `code` there; the bundled script then uses `/v1/systemone`. Error codes were renamed the same way (`systemone_*` → `ask_*`).
+`/v1/ask` was called `/v1/systemone` before, and that name still works. A gateway that does not serve `/v1/ask` yet answers `403` with no `code` there. Error codes were renamed the same way (`systemone_*` → `ask_*`).
 
-Auth: `Authorization: Bearer <JUVID_API_KEY>` (keys start with `jv_live_`). Create and revoke keys at https://juvid.ai/console/api-keys. A Juvid key can call only the `/v1/ask*` endpoints below.
+Auth: `Authorization: Bearer <api key>` (keys start with `jv_live_`). Create and revoke keys at https://juvid.ai/console/api-keys. A Juvid key can call only the `/v1/ask*` endpoints below.
 
 Errors use `{"detail": "...", "code": "..."}`. `code` is stable; `detail` is for humans.
 
