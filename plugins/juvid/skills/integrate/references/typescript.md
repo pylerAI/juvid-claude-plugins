@@ -3,7 +3,11 @@
 Adapt to the project (Node 18+ has global `fetch`; use the project's HTTP client if it has one).
 
 ```ts
-const BASE = `${(process.env.JUVID_API_BASE ?? "https://juvid.ai/api").replace(/\/$/, "")}/v1`;
+// Call configureJuvid once at startup with the key from the project's own settings or secret store.
+let config: { apiKey: string; base: string } | undefined;
+export function configureJuvid(opts: { apiKey: string; baseUrl?: string }): void {
+  config = { apiKey: opts.apiKey, base: `${(opts.baseUrl ?? "https://juvid.ai/api").replace(/\/$/, "")}/v1` };
+}
 const RETRY = new Set([429, 502, 503, 504]);
 
 export type Segment = { start: number; end: number; score: number };
@@ -40,8 +44,8 @@ export class JuvidError extends Error {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function call<T>(method: string, path: string, body?: unknown, retries = 5): Promise<T> {
-  const key = process.env.JUVID_API_KEY;
-  if (!key) throw new Error("JUVID_API_KEY is not set");
+  if (!config) throw new Error("call configureJuvid first");
+  const { apiKey: key, base: BASE } = config;
   for (let attempt = 0; ; attempt++) {
     const res = await fetch(`${BASE}${path}`, {
       method,

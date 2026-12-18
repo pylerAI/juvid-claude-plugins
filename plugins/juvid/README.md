@@ -1,38 +1,25 @@
 # Juvid for Claude Code
 
-Ask questions about videos from Claude Code with the [Juvid](https://juvid.ai) API — find when something appears, check brand safety, classify and score videos — or have Claude add Juvid calls to your own code.
+Add [Juvid](https://juvid.ai) video question-answering to your own code. Ask Claude to integrate Juvid and it writes a Juvid API client into your repository, in the language and HTTP library the project already uses: job submission, polling or callbacks, uploads, typed answers (yes/no, choice, score and time ranges), retries and tests that never call the real API.
 
-## Skills
+## Skill
 
 | Skill | What it does | Try |
 |---|---|---|
-| `ask-video` | Uploads the videos you point to, asks Juvid your questions about them and explains the answers. | "When does the lipstick appear in ~/Downloads/review.mp4, and is the mood positive?" |
-| `integrate` | Writes a Juvid client into your repository, in its own language and HTTP library, with tests that never call the real API. It sends nothing itself. | "Add a Juvid brand-safety check to our upload pipeline." |
+| `integrate` | Reads your repository, then writes the Juvid client, the question set you describe, error handling and tests. | "Add a Juvid brand-safety check to our upload pipeline." |
 
-## Setup
-
-1. Create an API key at <https://juvid.ai/console/api-keys> (no account yet? [join the waitlist](https://juvid.ai/waitlist)).
-2. Set it as `JUVID_API_KEY` in the environment that starts Claude Code, for example in your shell profile, and restart Claude Code. Never paste the key into the chat: the plugin reads it from the environment and never prints, logs or writes it.
-3. Python 3.9 or later must be on your `PATH`. The bundled script uses only the standard library; nothing is installed.
-
-## Cost
-
-Uploading is free. Each video Claude analyzes is charged to your organization's prepaid Juvid credits by its input tokens. Claude tells you how many videos it will analyze and waits for your yes before anything is charged, and reports what each answer cost (`usage.cost_usd`). Requests that get no answer are not charged. See [pricing](https://juvid.ai/pricing) and your balance under [Billing](https://juvid.ai/console/billing).
+You can also start it by name with `/juvid:integrate`.
 
 ## What the plugin sends and fetches
 
-The `ask-video` skill runs `skills/ask-video/scripts/juvid.py`. That script is the only part of the plugin that uses the network, and it talks to these places only:
+Nothing. The plugin is instructions and reference documents only: it ships no scripts, starts no servers, calls no API and never reads or handles your Juvid API key. Claude only reads and edits files in your repository, with the permissions you give it in Claude Code.
 
-| Destination | What goes there | When |
-|---|---|---|
-| Juvid API, `https://juvid.ai/api/v1/...` | Your API key (in the `Authorization` header), the video files you point to (uploaded to your organization's Juvid storage), your questions, and requests to list, read or delete your own uploads, folders and jobs. | Each command you approve. |
-| A video URL you give Claude | A plain `GET` for that file, without your API key. The file is saved to a temporary folder, uploaded to Juvid, and the temporary copy is deleted. | Only for links you give. |
+The code Claude writes calls the Juvid API (`https://juvid.ai/api`) when you run it, with the key you put in your project's own settings or secret store. Juvid's handling of your data is described in its [privacy policy](https://juvid.ai/privacy).
 
-Nothing else is sent: no telemetry, no analytics, no other hosts. Requests carry the user agent `juvid-claude-plugin/<version>`.
+## Using the generated code
 
-On your machine the script keeps small progress files for background uploads and jobs in your temporary folder (`juvid-batches`, owner-only). It removes each one when you collect its result.
-
-Uploaded videos stay in your organization's Juvid storage so you can ask about them again. Claude deletes uploads only when you ask. Juvid's handling of your data is described in its [privacy policy](https://juvid.ai/privacy).
+1. Create an API key at <https://juvid.ai/console/api-keys> (no account yet? [join the waitlist](https://juvid.ai/waitlist)) and store it the way your project stores other secrets.
+2. Each request the code sends is charged to your organization's prepaid Juvid credits by its input tokens; uploading is free and requests that get no answer are not charged. See [pricing](https://juvid.ai/pricing) and your balance under [Billing](https://juvid.ai/console/billing).
 
 ## Security
 
