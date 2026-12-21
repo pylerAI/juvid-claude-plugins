@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 
-BASE = os.environ.get("JUVID_API_BASE", "https://juvid.ai/api").rstrip("/") + "/v1"
+DEFAULT_BASE = "https://juvid.ai/api"
 RETRY = {429, 502, 503, 504}
 
 
@@ -31,10 +31,11 @@ class Segment:
 
 
 class JuvidClient:
-    def __init__(self, api_key: str | None = None, *, client: httpx.Client | None = None) -> None:
-        key = api_key or os.environ["JUVID_API_KEY"]
+    def __init__(self, api_key: str, *, base_url: str = DEFAULT_BASE,
+                 client: httpx.Client | None = None) -> None:
+        # The key comes from the project's own settings or secret store, passed in by the caller.
         self._http = client or httpx.Client(
-            base_url=BASE, headers={"Authorization": f"Bearer {key}"}, timeout=60
+            base_url=base_url.rstrip("/") + "/v1", headers={"Authorization": f"Bearer {api_key}"}, timeout=60
         )
 
     def _call(self, method: str, path: str, *, retries: int = 5, **kw: Any) -> Any:
@@ -103,6 +104,7 @@ def runs_above(answer: dict[str, Any], threshold: float) -> list[tuple[float, fl
 Reading answers:
 
 ```python
+client = JuvidClient(settings.juvid_api_key)  # from the project's settings
 job = client.wait(job_id)
 if job["status"] == "failed":
     log.warning("juvid job %s failed: %s", job_id, job["error"])  # not charged
