@@ -45,7 +45,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-VERSION = "0.1.15"
+VERSION = "0.2.1"
 DEFAULT_BASE = "https://juvid.ai/api"
 KEY_URL = "https://juvid.ai/console/api-keys"
 USER_AGENT = f"juvid-claude-plugin/{VERSION}"
