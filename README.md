@@ -19,6 +19,8 @@ Ask questions about videos from Claude Code with the [Juvid](https://juvid.ai) A
 
 Requires Python 3.9+ on your `PATH` (standard library only; nothing to install).
 
+The Claude plugin directory lists a code-writing edition (the `integrate` skill only, from the [`directory`](https://github.com/pylerAI/juvid-claude-plugins/tree/directory) branch). Install from this marketplace for the full plugin.
+
 ## What you can ask
 
 | Skill | Try |

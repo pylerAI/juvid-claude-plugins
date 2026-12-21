@@ -12,7 +12,7 @@ Write production-quality code in the user's repository that calls Juvid. The API
 Find out, from the repository, not by asking when the code can tell you:
 
 - Language, framework, HTTP client already in use (httpx/requests, fetch/axios, net/http, ...). Use that; do not add a new HTTP dependency.
-- How config and secrets are loaded (env vars, settings module, secret manager). The key goes through the same path, named `JUVID_API_KEY`.
+- How config and secrets are loaded (settings module, secret manager, env vars). The key goes through the same path.
 - Whether there is a job queue / background worker (Celery, RQ, Sidekiq, BullMQ, Cloud Tasks) and a public web server that could receive callbacks.
 - Test framework and how existing HTTP clients are mocked.
 
@@ -31,8 +31,8 @@ Videos the service already stores at a public URL → `video.url`. Files only on
 
 ## 3. Rules for the code
 
-- **Secrets:** read `JUVID_API_KEY` from configuration. Never hard-code it, log it, put it in URLs, or commit it. Add it to `.env.example` (empty) if the project has one.
-- **Base URL** configurable (`JUVID_API_BASE`, default `https://juvid.ai/api`).
+- **Secrets:** load the key through the project's existing secret or config path and pass it into the client; the client takes it as an argument and never looks it up itself. Never hard-code it, log it, put it in URLs, or commit it. If the project lists settings in an example file, add an empty entry for it.
+- **Base URL** configurable the same way (default `https://juvid.ai/api`).
 - **Typed answers:** model the four answer shapes (`noul`, `choice`, `score`, `time`) with the project's typing tools (dataclasses/pydantic, TypeScript types, structs). A `time` answer has `best`/`segments` by default, or `slots` (`[{start, end, p}]`) when the question sets `"output": "slots"`; make those fields optional. Handle `partial_failures` — a question can be missing from `answers`.
 - **Errors:**
   - `429`, `502`, `503`, `504` → retry with exponential backoff and jitter, never sooner than `Retry-After`. `429 ask_overloaded` means Juvid is at capacity and `503 ask_unavailable` a temporary outage; neither creates a job or charges, so resending a create request is safe.
@@ -52,4 +52,4 @@ Add tests with the project's mocking approach covering: job accepted → polled 
 
 ## 5. Finish
 
-Tell the user what you added, which env vars to set, and that each request is charged to their prepaid Juvid credits by input tokens (`usage.cost_usd` in each answer). Offer a one-off real run only if they want it, and only with their key already in the environment.
+Tell the user what you added, which settings to fill in (the key comes from https://juvid.ai/console/api-keys), and that each request is charged to their prepaid Juvid credits by input tokens (`usage.cost_usd` in each answer). Do not run the code against the real API yourself; tell the user how to run it once they have set their key.
