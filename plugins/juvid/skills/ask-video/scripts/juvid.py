@@ -13,6 +13,7 @@ Commands:
   ask       ask questions about uploaded videos (upload:<id> or video:<id>; charged to credits)
   wait      wait on a batch started with `ask --no-wait`, a bounded time per call
   text      ask questions about text, synchronously (no video)
+  live      analyze a live HLS stream; an answer every second while it runs
   job       get | list | wait
   uploads   list | delete
   folders   list | create | delete
@@ -21,14 +22,21 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import base64
+import contextlib
+import hashlib
 import http.client
 import json
 import mimetypes
 import os
 import re
+import socket
+import ssl
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -37,7 +45,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 DEFAULT_BASE = "https://juvid.ai/api"
 KEY_URL = "https://juvid.ai/console/api-keys"
 USER_AGENT = f"juvid-claude-plugin/{VERSION}"
@@ -703,6 +711,452 @@ def ask(
 
 
 # ---------------------------------------------------------------------------
+# Live: a live HLS stream, answered every second over one WebSocket
+# ---------------------------------------------------------------------------
+#
+# The CLI reads the stream's HLS playlist, downloads each new segment as soon as it appears and sends it to
+# `wss://.../v1/ask/live` (the same protocol the console's Live tab uses). The server cuts every segment into
+# 1-second ticks and sends one `answers` message per tick. Each message from the server is printed to stdout
+# as one JSON line as it arrives; the last line is a summary.
+
+LIVE_PATH = "/v1/ask/live"
+LIVE_READY_TIMEOUT_S = 30.0
+# After `stop` the server finishes the analysis and keeping the clips (up to about a minute), then sends `closed`.
+LIVE_CLOSE_TIMEOUT_S = 75.0
+# The server refuses a clip longer than this (seconds).
+LIVE_MAX_SEGMENT_S = 12.0
+LIVE_MAX_CLIP_BYTES = 16 * 1024 * 1024
+LIVE_DEFAULT_HEIGHT = 480
+# Close codes the gateway uses, as error codes.
+LIVE_CLOSE_CODES = {
+    4400: (400, "bad_request"),
+    4401: (401, "unauthorized"),
+    4402: (402, "insufficient_credits"),
+    4403: (403, "forbidden"),
+    4404: (404, "live_disabled"),
+    4409: (409, "session_limit"),
+    4451: (451, "unavailable_in_region"),
+    4503: (503, "unavailable"),
+}
+LIVE_PRINTED = {"status", "answers", "clip_failed", "archive_failed", "error", "closed"}
+
+
+class WebSocketClosed(Exception):
+    def __init__(self, code: int | None, reason: str) -> None:
+        super().__init__(f"{code} {reason}")
+        self.code, self.reason = code, reason
+
+
+class WebSocket:
+    """A minimal RFC 6455 client: text and binary messages, ping/pong, close. Sends are thread-safe;
+    one thread reads."""
+
+    def __init__(self, sock: socket.socket, rest: bytes = b"") -> None:
+        self.sock = sock
+        self.buf = rest
+        self.lock = threading.Lock()
+        self.closed = False
+
+    @classmethod
+    def connect(cls, url: str, headers: dict[str, str], timeout: float = 30) -> WebSocket:
+        u = urllib.parse.urlsplit(url)
+        if u.scheme not in ("ws", "wss") or not u.hostname:
+            raise UsageError(f"not a WebSocket URL: {url}")
+        port = u.port or (443 if u.scheme == "wss" else 80)
+        try:
+            sock = socket.create_connection((u.hostname, port), timeout=timeout)
+            if u.scheme == "wss":
+                sock = ssl.create_default_context().wrap_socket(sock, server_hostname=u.hostname)
+        except OSError as e:
+            raise ApiError(0, "network_error", str(e)) from None
+        key = base64.b64encode(os.urandom(16)).decode()
+        path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        host = u.hostname if u.port is None else f"{u.hostname}:{u.port}"
+        lines = [f"GET {path} HTTP/1.1", f"Host: {host}", "Upgrade: websocket", "Connection: Upgrade",
+                 f"Sec-WebSocket-Key: {key}", "Sec-WebSocket-Version: 13"]
+        lines += [f"{k}: {v}" for k, v in headers.items()]
+        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        raw = b""
+        while b"\r\n\r\n" not in raw:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ApiError(0, "network_error", "the server closed the connection during the handshake")
+            raw += chunk
+            if len(raw) > 65536:
+                raise ApiError(0, "network_error", "handshake response too large")
+        head, rest = raw.split(b"\r\n\r\n", 1)
+        status_line, *header_lines = head.decode("latin-1").split("\r\n")
+        parts = status_line.split(" ", 2)
+        status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+        if status != 101:
+            sock.close()
+            raise _api_error(status, rest[:2000])
+        got = {k.strip().lower(): v.strip() for k, _, v in (h.partition(":") for h in header_lines)}
+        want = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        if got.get("sec-websocket-accept") != want:
+            sock.close()
+            raise ApiError(0, "network_error", "bad WebSocket handshake")
+        sock.settimeout(None)
+        return cls(sock, rest)
+
+    @staticmethod
+    def frame(opcode: int, payload: bytes, mask: bool = True) -> bytes:
+        head = bytes([0x80 | opcode])
+        n = len(payload)
+        bit = 0x80 if mask else 0
+        if n < 126:
+            head += bytes([bit | n])
+        elif n < 65536:
+            head += bytes([bit | 126]) + struct.pack("!H", n)
+        else:
+            head += bytes([bit | 127]) + struct.pack("!Q", n)
+        if not mask:
+            return head + payload
+        key = os.urandom(4)
+        return head + key + _xor(payload, key)
+
+    def _send(self, opcode: int, payload: bytes) -> None:
+        with self.lock:
+            if self.closed:
+                raise WebSocketClosed(None, "closed")
+            self.sock.sendall(self.frame(opcode, payload))
+
+    def send_text(self, text: str) -> None:
+        self._send(0x1, text.encode())
+
+    def send_json(self, obj: Any) -> None:
+        self.send_text(json.dumps(obj))
+
+    def send_binary(self, data: bytes) -> None:
+        self._send(0x2, data)
+
+    def send_message_pair(self, obj: Any, data: bytes) -> None:
+        """A JSON message and the binary message that belongs to it, with nothing sent between them."""
+        with self.lock:
+            if self.closed:
+                raise WebSocketClosed(None, "closed")
+            self.sock.sendall(self.frame(0x1, json.dumps(obj).encode()) + self.frame(0x2, data))
+
+    def _read(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            chunk = self.sock.recv(max(65536, n - len(self.buf)))
+            if not chunk:
+                raise WebSocketClosed(1006, "connection lost")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def recv(self) -> str | bytes:
+        """The next text (str) or binary (bytes) message. Raises WebSocketClosed on close."""
+        parts: list[bytes] = []
+        kind = None
+        while True:
+            b0, b1 = self._read(2)
+            opcode, fin = b0 & 0x0F, b0 & 0x80
+            n = b1 & 0x7F
+            if n == 126:
+                n = struct.unpack("!H", self._read(2))[0]
+            elif n == 127:
+                n = struct.unpack("!Q", self._read(8))[0]
+            key = self._read(4) if b1 & 0x80 else None
+            payload = self._read(n)
+            if key:
+                payload = _xor(payload, key)
+            if opcode == 0x8:
+                code = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else None
+                with contextlib.suppress(OSError, WebSocketClosed):
+                    self._send(0x8, payload[:2])
+                self.closed = True
+                raise WebSocketClosed(code, payload[2:].decode("utf-8", "replace"))
+            if opcode == 0x9:
+                with contextlib.suppress(OSError, WebSocketClosed):
+                    self._send(0xA, payload)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode in (0x1, 0x2):
+                kind = opcode
+            parts.append(payload)
+            if fin:
+                data = b"".join(parts)
+                return data.decode() if kind == 0x1 else data
+
+    def close(self, code: int = 1000) -> None:
+        with contextlib.suppress(OSError, WebSocketClosed):
+            self._send(0x8, struct.pack("!H", code))
+        self.closed = True
+        with contextlib.suppress(OSError):
+            self.sock.close()
+
+
+def _xor(data: bytes, key: bytes) -> bytes:
+    n = len(data)
+    mask = (key * (n // 4 + 1))[:n]
+    return (int.from_bytes(data, "big") ^ int.from_bytes(mask, "big")).to_bytes(n, "big")
+
+
+def live_url(base: str) -> str:
+    u = urllib.parse.urlsplit(base.rstrip("/"))
+    scheme = {"https": "wss", "http": "ws"}.get(u.scheme, u.scheme)
+    return urllib.parse.urlunsplit((scheme, u.netloc, u.path + LIVE_PATH, "", ""))
+
+
+# --- HLS -----------------------------------------------------------------------------------------
+
+
+def _attrs(line: str) -> dict[str, str]:
+    return {k.upper(): v.strip('"') for k, v in re.findall(r'([A-Za-z0-9-]+)=("[^"]*"|[^,]*)', line.split(":", 1)[-1])}
+
+
+def pick_variant(text: str, base: str, max_height: int) -> str | None:
+    """The master playlist's variant with the largest height at or under max_height (the console's rule):
+    the first variant when none has a height, the lowest when all are taller."""
+    lines = [ln.strip() for ln in text.splitlines()]
+    variants = []
+    for i, ln in enumerate(lines):
+        if not ln.startswith("#EXT-X-STREAM-INF:"):
+            continue
+        uri = next((x for x in lines[i + 1:] if x and not x.startswith("#")), None)
+        if uri is None:
+            continue
+        a = _attrs(ln)
+        m = re.match(r"\d+x(\d+)", a.get("RESOLUTION", ""))
+        bw = a.get("BANDWIDTH", "0")
+        variants.append((urllib.parse.urljoin(base, uri), int(m.group(1)) if m else None,
+                         int(bw) if bw.isdigit() else 0))
+    if not variants:
+        return None
+    sized = [v for v in variants if v[1] is not None]
+    if not sized:
+        return variants[0][0]
+    fit = [v for v in sized if v[1] <= max_height]
+    if fit:
+        return max(fit, key=lambda v: (v[1], v[2]))[0]
+    return min(sized, key=lambda v: (v[1], v[2]))[0]
+
+
+def parse_media_playlist(text: str, base: str) -> dict[str, Any]:
+    seq = 0
+    target = 2.0
+    segments: list[dict[str, Any]] = []
+    encrypted = ended = False
+    duration: float | None = None
+    discontinuity = False
+    init: str | None = None
+    for raw in text.splitlines():
+        ln = raw.strip()
+        if ln.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+            seq = int(ln.split(":", 1)[1])
+        elif ln.startswith("#EXT-X-TARGETDURATION:"):
+            target = float(ln.split(":", 1)[1])
+        elif ln.startswith("#EXT-X-KEY:"):
+            encrypted = _attrs(ln).get("METHOD", "NONE").upper() != "NONE"
+        elif ln.startswith("#EXT-X-MAP:"):
+            uri = _attrs(ln).get("URI")
+            init = urllib.parse.urljoin(base, uri) if uri else None
+        elif ln.startswith("#EXT-X-DISCONTINUITY") and not ln.startswith("#EXT-X-DISCONTINUITY-"):
+            discontinuity = True
+        elif ln.startswith("#EXT-X-ENDLIST"):
+            ended = True
+        elif ln.startswith("#EXTINF:"):
+            duration = float(ln.split(":", 1)[1].split(",", 1)[0])
+        elif ln and not ln.startswith("#") and duration is not None:
+            segments.append({"seq": seq + len(segments), "url": urllib.parse.urljoin(base, ln),
+                             "duration": duration, "discontinuity": discontinuity, "map": init})
+            duration, discontinuity = None, False
+    return {"target": target, "segments": segments, "encrypted": encrypted, "ended": ended}
+
+
+def _fetch(url: str, timeout: float = 15) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read(LIVE_MAX_CLIP_BYTES + 1)
+    except urllib.error.HTTPError as e:
+        raise ApiError(e.code, "source_unreadable", f"the stream answered HTTP {e.code} ({urllib.parse.urlsplit(url).netloc})") from None
+    except (urllib.error.URLError, OSError) as e:
+        raise ApiError(0, "source_unreadable", f"could not read the stream ({urllib.parse.urlsplit(url).netloc}): {getattr(e, 'reason', e)}") from None
+
+
+class HlsSegments:
+    """Yields each new segment of a live HLS stream once, as one clip file (fMP4: init + segment; MPEG-TS:
+    the segment), starting at the live edge."""
+
+    def __init__(self, url: str, max_height: int, fetch: Callable[[str], bytes] = _fetch,
+                 clock: Callable[[], float] = time.time) -> None:
+        self.fetch, self.clock = fetch, clock
+        text = fetch(url).decode("utf-8", "replace")
+        if "#EXTM3U" not in text:
+            raise ApiError(0, "source_unreadable", "the link is not an HLS playlist (.m3u8)")
+        if re.search(r"^#EXTINF:", text, re.M):
+            self.url = url
+        else:
+            chosen = pick_variant(text, url, max_height)
+            if chosen is None:
+                raise ApiError(0, "source_unreadable", "the playlist lists no streams")
+            self.url = chosen
+        self.last_seq: int | None = None
+        self.inits: dict[str, bytes] = {}
+        self.cursor_ms: float | None = None
+        self.ended = False
+
+    def poll(self) -> tuple[list[dict[str, Any]], float]:
+        """New segments since the last poll, and how long to wait before polling again (seconds)."""
+        pl = parse_media_playlist(self.fetch(self.url).decode("utf-8", "replace"), self.url)
+        if pl["encrypted"]:
+            raise ApiError(0, "source_encrypted", "the stream is encrypted (EXT-X-KEY); it cannot be analyzed")
+        segs = pl["segments"]
+        if self.last_seq is None and segs:
+            segs = segs[-1:]  # start at the live edge
+        new = [s for s in segs if self.last_seq is None or s["seq"] > self.last_seq]
+        out = []
+        for s in new:
+            if s["duration"] > LIVE_MAX_SEGMENT_S:
+                raise ApiError(0, "segment_too_long",
+                               f"the stream's segments are {s['duration']:.0f} s; at most {LIVE_MAX_SEGMENT_S:.0f} s are supported")
+            body = self.fetch(s["url"])
+            init = b""
+            if s["map"]:
+                if s["map"] not in self.inits:
+                    self.inits[s["map"]] = self.fetch(s["map"])
+                init = self.inits[s["map"]]
+            # Broadcast time of the clip: a segment ends when it first shows up in the playlist; the next ones
+            # follow on by their durations so clips neither overlap nor leave gaps (the console's rule).
+            now_ms = self.clock() * 1000
+            if self.cursor_ms is None or s["discontinuity"] or self.cursor_ms > now_ms + 30_000:
+                self.cursor_ms = now_ms - s["duration"] * 1000
+            start = self.cursor_ms
+            self.cursor_ms = start + s["duration"] * 1000
+            self.last_seq = s["seq"]
+            data = init + body
+            if len(data) > LIVE_MAX_CLIP_BYTES:
+                raise ApiError(0, "segment_too_large", "a segment is larger than 16 MB; pick a lower --max-height")
+            out.append({"data": data, "start_ms": int(start), "end_ms": int(self.cursor_ms),
+                        "mime_type": "video/mp4" if s["map"] else "video/mp2t"})
+        self.ended = pl["ended"]
+        return out, max(0.5, pl["target"] / 2)
+
+
+# --- session -------------------------------------------------------------------------------------
+
+
+def _emit(msg: dict[str, Any]) -> None:
+    print(json.dumps(msg, ensure_ascii=False), flush=True)
+
+
+def live(
+    base: str,
+    key: str,
+    source: str,
+    questions: dict[str, Any],
+    *,
+    state: str,
+    max_height: int = LIVE_DEFAULT_HEIGHT,
+    duration: float | None = None,
+    connect: Callable[..., WebSocket] = WebSocket.connect,
+    segments: Callable[[str, int], HlsSegments] = HlsSegments,
+    emit: Callable[[dict[str, Any]], None] = _emit,
+) -> dict[str, Any]:
+    """Analyze a live HLS stream until `duration` seconds pass, the stream ends, Ctrl-C, or the server stops."""
+    hls = segments(source, max_height)
+    ws = connect(live_url(base), {"Authorization": f"Bearer {key}", "User-Agent": USER_AGENT})
+    # Only the host: stream links often carry an access token in the path or the query.
+    summary: dict[str, Any] = {"source": urllib.parse.urlsplit(hls.url).netloc, "clips_sent": 0, "answers": 0}
+    ready = threading.Event()
+    done = threading.Event()
+    stop_sending = threading.Event()
+    result: dict[str, Any] = {}
+
+    def reader() -> None:
+        try:
+            while True:
+                raw = ws.recv()
+                if not isinstance(raw, str):
+                    continue
+                msg = json.loads(raw)
+                kind = msg.get("type")
+                if kind == "ready":
+                    summary["session_id"] = msg.get("session_id")
+                    ready.set()
+                    continue
+                if kind == "answers":
+                    summary["answers"] += 1
+                if kind in LIVE_PRINTED:
+                    emit(msg)
+                if kind == "error" and msg.get("fatal"):
+                    summary["error"] = msg.get("code")
+                    stop_sending.set()
+                if kind == "closed":
+                    summary["closed"] = {k: v for k, v in msg.items() if k != "type"}
+                    stop_sending.set()
+                    break
+        except WebSocketClosed as e:
+            if "closed" not in summary:
+                result["close"] = (e.code, e.reason)
+        except (OSError, ValueError) as e:
+            result["close"] = (1006, str(e))
+        finally:
+            stop_sending.set()
+            ready.set()
+            done.set()
+
+    ws.send_json({"type": "start", "state": state, "questions": questions})
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    log(f"live: connecting ({summary['source']})")
+    ready.wait(LIVE_READY_TIMEOUT_S)
+    if "close" in result:
+        ws.close()
+        code, reason = result["close"]
+        status, err = LIVE_CLOSE_CODES.get(code or 0, (0, "closed"))
+        raise ApiError(status, err, reason or f"the server closed the connection ({code})")
+    if not ready.is_set():
+        ws.close()
+        raise ApiError(0, "timeout", "the server did not accept the session")
+    log(f"live: session {summary.get('session_id')} started; Ctrl-C to stop")
+    started = time.monotonic()
+    index = 0
+    stopped_by = "server"
+    try:
+        while not stop_sending.is_set():
+            if duration is not None and time.monotonic() - started >= duration:
+                stopped_by = "duration"
+                break
+            clips, wait = hls.poll()
+            for c in clips:
+                if stop_sending.is_set():
+                    break
+                ws.send_message_pair({"type": "clip", "index": index, "media_start_ms": c["start_ms"],
+                                      "media_end_ms": c["end_ms"], "mime_type": c["mime_type"]}, c["data"])
+                index += 1
+                summary["clips_sent"] = index
+            if hls.ended:
+                stopped_by = "stream_ended"
+                break
+            stop_sending.wait(wait)
+    except KeyboardInterrupt:
+        stopped_by = "interrupted"
+    except ApiError as e:
+        summary["source_error"] = e.as_dict()["error"]
+        stopped_by = "source_error"
+    except WebSocketClosed:
+        pass
+    summary["stopped_by"] = stopped_by
+    if not done.is_set():
+        log("live: stopping; waiting for the last answers and for the clips to be kept")
+        with contextlib.suppress(OSError, WebSocketClosed):
+            ws.send_json({"type": "stop"})
+        done.wait(LIVE_CLOSE_TIMEOUT_S)
+    ws.close()
+    if "close" in result and "closed" not in summary:
+        code, reason = result["close"]
+        status, err = LIVE_CLOSE_CODES.get(code or 0, (0, "closed"))
+        summary["error"] = summary.get("error") or err
+        summary["close"] = {"code": code, "reason": reason, "status": status}
+    return summary
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -739,6 +1193,15 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("batch")
     w.add_argument("--for", dest="wait_for", type=float, default=60,
                    help="seconds to wait in this call before printing progress (default 60)")
+
+    lv = sub.add_parser("live", help="analyze a live HLS stream, an answer every second (stdout: one JSON line "
+                                     "per server message, then a summary)")
+    lv.add_argument("source", help="the stream's HLS playlist URL (.m3u8)")
+    lv.add_argument("--questions", required=True, help="JSON object or path to a JSON file")
+    lv.add_argument("--state", default="A live stream.", help="what the questions are about")
+    lv.add_argument("--max-height", type=int, default=LIVE_DEFAULT_HEIGHT,
+                    help="pick the stream's rendition at or under this height (default 480)")
+    lv.add_argument("--duration", type=float, help="stop after this many seconds (default: until Ctrl-C or the stream ends)")
 
     t = sub.add_parser("text", help="ask questions about text (synchronous)")
     t.add_argument("--state", required=True)
@@ -786,6 +1249,9 @@ def run(args: argparse.Namespace, client_factory: Callable[[], Client]) -> Any:
             timeout=args.timeout, wait=not args.no_wait,
         )
     client = client_factory()
+    if args.cmd == "live":
+        return live(client.base, client.key, args.source, load_questions(args.questions),
+                    state=args.state, max_height=args.max_height, duration=args.duration)
     if args.cmd == "wait":
         return wait_batch(client, args.batch, args.wait_for)
     if args.cmd == "text":
@@ -838,6 +1304,8 @@ def _failed(out: Any) -> bool:
                        ("job_id" in r and "job" not in r and "error" not in r) for r in out["results"])
     if "error" in out:
         return True
+    if "clips_sent" in out:  # live
+        return bool(out.get("source_error")) or out.get("answers", 0) == 0
     return out.get("job", out).get("status") == "failed"
 
 

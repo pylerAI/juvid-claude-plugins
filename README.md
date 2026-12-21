@@ -27,6 +27,7 @@ The Claude plugin directory lists a code-writing edition (the `integrate` skill 
 |---|---|
 | `ask-video` | "When does the lipstick appear in ~/Downloads/review.mp4, and is the mood positive?" |
 | | "Score the videos in links.txt for brand safety and give me a table." |
+| | "Watch this live stream (.m3u8) for a minute and tell me when a logo shows up." |
 | `integrate` | "Add a Juvid brand-safety check to our upload pipeline." |
 
 Each video Claude analyzes is charged to your prepaid Juvid credits by its input tokens. Claude tells you how many videos it will analyze and waits for your yes, reports what each answer cost (`usage.cost_usd`), and requests that get no answer are not charged. See [pricing](https://juvid.ai/pricing) and your balance under [Billing](https://juvid.ai/console/billing).
