@@ -1,7 +1,7 @@
 {
   "name": "juvid",
-  "version": "0.2.0-directory",
-  "description": "Add Juvid video question-answering to your own code from Claude Code: Claude writes a Juvid API client in your project's language — jobs, polling or callbacks, uploads, typed answers, retries and tests. The plugin writes code only; it calls no API itself.",
+  "version": "0.2.0",
+  "description": "Ask questions about videos with the Juvid API from Claude Code: find when something appears, classify, score and check brand safety, or add Juvid calls to your own code. Needs a Juvid API key in JUVID_API_KEY.",
   "author": {
     "name": "Juvid",
     "url": "https://juvid.ai"
@@ -13,8 +13,7 @@
     "video",
     "video-understanding",
     "brand-safety",
-    "api",
-    "sdk"
+    "api"
   ],
   "license": "Apache-2.0"
 }

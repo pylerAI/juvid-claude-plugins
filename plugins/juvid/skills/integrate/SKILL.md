@@ -1,11 +1,11 @@
 ---
 name: integrate
-description: Add Juvid video question-answering calls to the user's own codebase — client code for submitting video jobs, polling or receiving callbacks, uploads, reading typed answers (noul, choice, score, time) and handling credit and retry errors, in the project's language and HTTP library. Use when someone wants to "integrate Juvid", "call the Juvid API from our backend", "add brand-safety checks with Juvid to our upload pipeline", "write a Juvid client", or asks how to use the Juvid API in code. It writes code only; the skill itself calls no API and never handles the user's key.
+description: Add Juvid video question-answering calls to the user's own codebase — client code for submitting video jobs, polling or receiving callbacks, uploads, reading typed answers (noul, choice, score, time) and handling credit and retry errors, in the project's language and HTTP library. Use when someone wants to "integrate Juvid", "call the Juvid API from our backend", "add brand-safety checks with Juvid to our upload pipeline", "write a Juvid client", or asks how to use the Juvid API in code. Not for asking about a video right now — use the ask-video skill for that.
 ---
 
 # Integrate the Juvid API into the user's code
 
-Write production-quality code in the user's repository that calls Juvid. The API contract is in [references/api.md](references/api.md) — read it before writing code. Language patterns are in [references/python.md](references/python.md) and [references/typescript.md](references/typescript.md); for other languages follow the same structure.
+Write production-quality code in the user's repository that calls Juvid. The API contract is in [../ask-video/references/api.md](../ask-video/references/api.md) — read it before writing code. Language patterns are in [references/python.md](references/python.md) and [references/typescript.md](references/typescript.md); for other languages follow the same structure.
 
 ## 1. Look before writing
 
