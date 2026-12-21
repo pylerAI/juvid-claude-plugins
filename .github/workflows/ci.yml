@@ -22,9 +22,23 @@ jobs:
       - name: claude plugin validate
         run: npx --yes @anthropic-ai/claude-code@latest plugin validate --strict .
       - uses: astral-sh/setup-uv@v6
+      - name: eval history matches SKILL.md
+        run: python3 evals/juvid/scripts/make_history.py --check
       - name: Agent Skills spec
         run: |
           for skill in plugins/*/skills/*/; do
             uvx --from 'skills-ref==0.1.1' agentskills validate "$skill"
           done
 
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      # setup-python has no 3.9 build for newer ubuntu-latest images; uv-managed Python does.
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run --no-project --python ${{ matrix.python }} python -m unittest discover -s tests -v
